@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Values.serviceNames.ingest }}
+  labels:
+    {{- include "weftplane-lens.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    - name: ingest
+      port: {{ .Values.ingestPort }}
+      targetPort: ingest
+      protocol: TCP
+    - name: otlp-grpc
+      port: {{ .Values.otlpGrpcPort }}
+      targetPort: otlp-grpc
+      protocol: TCP
+    - name: ops
+      port: {{ .Values.opsPort }}
+      targetPort: ops
+      protocol: TCP
+  selector:
+    {{- include "weftplane-lens.selectorLabels" . | nindent 4 }}

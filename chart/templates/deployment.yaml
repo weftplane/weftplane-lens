@@ -1,0 +1,109 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "weftplane-lens.fullname" . }}
+  labels:
+    {{- include "weftplane-lens.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "weftplane-lens.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-lens.selectorLabels" . | nindent 8 }}
+    spec:
+      # Lens talks to Postgres and its own listeners only — no API reads,
+      # no informers (§3.1).
+      automountServiceAccountToken: false
+      serviceAccountName: {{ include "weftplane-lens.serviceAccountName" . }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ .Chart.Name }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- with .Values.imagePullSecrets }}
+          imagePullSecrets:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            {{- if .Values.database.url }}
+            - name: LENS_DATABASE_URL
+              value: {{ .Values.database.url | quote }}
+            {{- else }}
+            {{- if not .Values.database.urlSecret }}
+            {{- fail "database.url or database.urlSecret required" }}
+            {{- end }}
+            - name: LENS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.database.urlSecret }}
+                  key: {{ .Values.database.urlSecretKey }}
+            {{- end }}
+            - name: LENS_INGEST_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weftplane-lens.secretName" . }}
+                  key: {{ include "weftplane-lens.ingestTokensKey" . }}
+            {{- if .Values.otlpBindings }}
+            - name: LENS_OTLP_BINDINGS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weftplane-lens.secretName" . }}
+                  key: otlp-bindings
+            {{- end }}
+            {{- if .Values.queryTokens }}
+            - name: LENS_QUERY_TOKENS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weftplane-lens.secretName" . }}
+                  key: query-tokens
+            - name: LENS_CURSOR_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weftplane-lens.secretName" . }}
+                  key: cursor-key
+            {{- end }}
+            - name: LENS_INGEST_ADDR
+              value: {{ printf ":%d" (int .Values.ingestPort) | quote }}
+            - name: LENS_OTLP_GRPC_ADDR
+              value: {{ printf ":%d" (int .Values.otlpGrpcPort) | quote }}
+            - name: LENS_QUERY_ADDR
+              value: {{ printf ":%d" (int .Values.queryPort) | quote }}
+            - name: LENS_OPS_ADDR
+              value: {{ printf ":%d" (int .Values.opsPort) | quote }}
+          ports:
+            - name: ingest
+              containerPort: {{ .Values.ingestPort }}
+              protocol: TCP
+            - name: otlp-grpc
+              containerPort: {{ .Values.otlpGrpcPort }}
+              protocol: TCP
+            - name: query
+              containerPort: {{ .Values.queryPort }}
+              protocol: TCP
+            - name: ops
+              containerPort: {{ .Values.opsPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: {{ .Values.probes.livenessPath }}
+              port: ops
+          readinessProbe:
+            httpGet:
+              path: {{ .Values.probes.readinessPath }}
+              port: ops
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

@@ -1,0 +1,229 @@
+// Lens C9 query API (design-lens §5.4): served on 9443 over ConnectRPC.
+// The REST-shaped projection consumers see through Core's proxy (§5.5)
+// maps field-for-field onto these messages (protojson camelCase is the
+// wire contract, mirroring the house pattern). All methods are
+// deny-by-default (§7.3): the server re-validates scope containment and
+// never honors client filters outside the asserted scopes.
+//
+// Error contract: refusals carry the §5.4 problem types in the error
+// message (https://weftplane.io/problems/telemetry-scope-denied et al.);
+// Core's proxy renders them as RFC 9457 problem+json. The 403 body is
+// byte-identical whether the named workspace/project exists or has
+// telemetry — scope denial is not a cross-workspace existence oracle
+// (S-lens-3.1).
+syntax = "proto3";
+
+package weftplane.lens.v1;
+
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/weftplane/weftplane-lens/internal/query/lensv1;lensv1";
+
+service LensQuery {
+  // Filter spans by time range, release, name, status, model; keyset
+  // pagination via the opaque 24h cursor.
+  rpc QueryTraces(QueryTracesRequest) returns (QueryTracesResponse);
+  // Full span tree for one trace, ordered by (ts, span_id).
+  rpc GetTrace(GetTraceRequest) returns (GetTraceResponse);
+  // Deduplicated token records THROUGH the token_usage precedence view
+  // (§5.3) — never raw tables; optional group-by rollups.
+  rpc QueryTokenUsage(QueryTokenUsageRequest) returns (QueryTokenUsageResponse);
+  // Cost attribution rollups (§6.3): workspace → project → release → day.
+  rpc QueryCostRollup(QueryCostRollupRequest) returns (QueryCostRollupResponse);
+  // Per-release agent-span-estimated vs provider-reported deltas (S4).
+  // Lens serves deltas only — the 5% judgment is the S4 eval leg.
+  rpc QueryReconciliation(QueryReconciliationRequest) returns (QueryReconciliationResponse);
+  // Error-rate time series per release/cluster. INTERNAL-ONLY: the
+  // sa/fleet allowlist (S5); human-class principals are denied.
+  rpc QueryErrorRate(QueryErrorRateRequest) returns (QueryErrorRateResponse);
+}
+
+// Half-open window: ts >= start AND ts < end. An unset bound is open.
+message TimeRange {
+  google.protobuf.Timestamp start = 1;
+  google.protobuf.Timestamp end = 2;
+}
+
+message QueryTracesRequest {
+  string workspace = 1;
+  TimeRange time_range = 2;
+  string release_digest = 3;
+  string release_ref = 4;
+  string name = 5;
+  optional int32 status_code = 6;
+  string model = 7;
+  optional string project_id = 8;
+  int32 page_size = 9;      // default 100, clamped to 1000
+  string page_token = 10;   // opaque, 24h
+}
+
+message QueryTracesResponse {
+  repeated Span spans = 1;
+  string next_page_token = 2;
+}
+
+message GetTraceRequest {
+  string workspace = 1;
+  string trace_id = 2;
+}
+
+message GetTraceResponse {
+  repeated Span spans = 1;
+}
+
+// Span mirrors the lens.spans row (§4.2); attributes/resource_attributes
+// are the scrubbed jsonb passthrough (Struct is the wire shape).
+message Span {
+  string trace_id = 1;
+  string span_id = 2;
+  string parent_span_id = 3;
+  string name = 4;
+  int32 span_kind = 5;
+  int32 status_code = 6;
+  string status_message = 7;
+  int64 duration_ns = 8;
+  google.protobuf.Timestamp ts = 9;
+  string release_digest = 10;
+  string release_ref = 11;
+  string cluster = 12;
+  string provider = 13;
+  string model = 14;
+  string error_type = 15;
+  optional string project_id = 16;
+  google.protobuf.Struct attributes = 17;
+  google.protobuf.Struct resource_attributes = 18;
+}
+
+enum GroupBy {
+  GROUP_BY_UNSPECIFIED = 0;
+  GROUP_BY_PROJECT = 1;
+  GROUP_BY_RELEASE = 2;
+  GROUP_BY_DAY = 3;
+  GROUP_BY_MODEL = 4;
+}
+
+message QueryTokenUsageRequest {
+  string workspace = 1;
+  optional string project_id = 2;
+  TimeRange time_range = 3;
+  string release_digest = 4;
+  repeated GroupBy group_by = 5;
+  int32 page_size = 6;
+  string page_token = 7;
+}
+
+message QueryTokenUsageResponse {
+  // Exactly one of records/groups is populated: records when group_by is
+  // empty, groups otherwise.
+  repeated TokenUsageRecord records = 1;
+  repeated TokenUsageGroup groups = 2;
+  string next_page_token = 3;
+}
+
+// One winning row of lens.token_usage (§5.3): the deduped, precedence-
+// resolved view. token_source distinguishes provider_reported (3) from
+// estimated (1); loser rows stay stored for the estimation audit.
+message TokenUsageRecord {
+  string workspace_id = 1;
+  optional string project_id = 2;
+  string release_cluster = 3;
+  string release_namespace = 4;
+  string release_name = 5;
+  string release_digest = 6;
+  google.protobuf.Timestamp event_time = 7;
+  string provider = 8;
+  string model = 9;
+  int64 tokens_in = 10;
+  int64 tokens_out = 11;
+  int64 cache_read_tokens = 12;
+  int64 cache_write_tokens = 13;
+  string token_source = 14;
+  optional int64 cost_micros = 15;
+  optional string cost_currency = 16;
+  string source_kind = 17; // "usage_record" | "span"
+}
+
+// Aggregated token usage; only the requested group dimensions are
+// populated, the rest stay zero/empty.
+message TokenUsageGroup {
+  optional string project_id = 1;
+  string release_digest = 2;
+  string day = 3; // YYYY-MM-DD, UTC
+  string model = 4;
+  int64 tokens_in = 5;
+  int64 tokens_out = 6;
+  int64 records = 7;
+}
+
+message QueryCostRollupRequest {
+  string workspace = 1;
+  optional string project_id = 2;
+  TimeRange time_range = 3;
+  repeated GroupBy group_by = 4;
+  int32 page_size = 5;
+  string page_token = 6;
+}
+
+message QueryCostRollupResponse {
+  repeated CostGroup groups = 1;
+  string next_page_token = 2;
+}
+
+// Cost rollup group; unpriced rows (cost_micros null) are excluded, not
+// zeroed (D-lens-08: cost is never invented).
+message CostGroup {
+  optional string project_id = 1;
+  string release_digest = 2;
+  string day = 3;
+  int64 cost_micros = 4;
+  string currency = 5;
+  int64 records = 6;
+}
+
+message QueryReconciliationRequest {
+  string workspace = 1;
+  optional string release_digest = 2;
+  TimeRange time_range = 3;
+  int32 page_size = 4;
+  string page_token = 5;
+}
+
+message QueryReconciliationResponse {
+  repeated ReconciliationRow rows = 1;
+  string next_page_token = 2;
+}
+
+// Per-release source deltas read through the precedence view: a call
+// carrying both signals counts ONCE (as provider_reported); estimated
+// sums are the estimated-only winners. Delta columns are informational
+// arithmetic over the sums — lens never self-judges the 5% criterion.
+message ReconciliationRow {
+  string release_digest = 1;
+  int64 provider_reported_tokens_in = 2;
+  int64 provider_reported_tokens_out = 3;
+  int64 estimated_tokens_in = 4;
+  int64 estimated_tokens_out = 5;
+  int64 provider_reported_calls = 6;
+  int64 estimated_calls = 7;
+}
+
+message QueryErrorRateRequest {
+  string workspace = 1;
+  string release_digest = 2;
+  string cluster = 3;
+  TimeRange time_range = 4;
+  int32 bucket_seconds = 5; // default 300, clamped [60, 3600]
+}
+
+message QueryErrorRateResponse {
+  repeated ErrorRateBucket buckets = 1;
+}
+
+// Errored = status_code 2 (ERROR) or non-empty error_type; rate is
+// computed client-side from total/errored (no float on the wire).
+message ErrorRateBucket {
+  google.protobuf.Timestamp bucket_start = 1;
+  int64 total = 2;
+  int64 errored = 3;
+}

@@ -1,0 +1,83 @@
+# Values per docs/design.md §3.1: one binary — 4318 usage+OTLP/HTTP,
+# 4317 OTLP/gRPC, 9443 C9 query API (ConnectRPC), 8081 ops
+# (/healthz /readyz /metrics). Lens needs no Kubernetes API access.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/weftplane/weftplane-lens
+  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+ingestPort: 4318
+otlpGrpcPort: 4317
+queryPort: 9443
+opsPort: 8081
+
+service:
+  type: ClusterIP
+
+# Cross-repo contract (gateway handoff notes): the gateway chart's
+# lens.ingestURL points at the lens-ingest Service (POST /v1/ingest/usage)
+# and its lens.ingestTokenSecret references the shared token secret by
+# name, key `token`. Keep these names stable across deploys.
+serviceNames:
+  ingest: lens-ingest
+  api: lens-api
+
+# Ingest tokens (§7.1). The chart renders one Secret (ingestToken.name)
+# carrying:
+#   token          — the shared per-cluster credential; the gateway sink
+#                    sends it (gateway chart reads key `token`), and the
+#                    lens allowlist accepts it.
+#   tokens         — optional comma-separated allowlist for dev clusters
+#                    with several bindings; LENS_INGEST_TOKENS reads this
+#                    key when set, `token` otherwise.
+#   otlp-bindings  — LENS_OTLP_BINDINGS JSON (see below) when set.
+#   query-tokens   — LENS_QUERY_TOKENS JSON (see below) when set.
+#   cursor-key     — LENS_CURSOR_KEY when query tokens are configured.
+# Token material never lands in the Deployment spec. To reference a
+# platform-provisioned Secret instead, set create=false and keep the key
+# names above.
+ingestToken:
+  create: true
+  name: lens-ingest-token
+  token: ""
+  tokens: ""
+
+# OTLP per-cluster bindings (§7.1): LENS_OTLP_BINDINGS JSON
+# ([{token, cluster, workspace_id}]). Unset = OTLP fail-closed (deny
+# everything) while the usage-v1 endpoint stays up.
+otlpBindings: ""
+
+# C9 query API (§5.4): LENS_QUERY_TOKENS JSON ([{token, class, scopes}]).
+# Unset = the 9443 listener never opens (ingest stays up). Requires
+# cursorKey (>=32 chars, validated again at process load — exit 1).
+queryTokens: ""
+cursorKey: ""
+
+# Postgres DSN (LENS_DATABASE_URL, lens schema). Inline url follows the
+# dev convention (visible dev-only password); urlSecret is the
+# platform-managed path (the platform's schema+DSN pass provisions it).
+# Exactly one must be set.
+database:
+  url: ""
+  urlSecret: ""
+  urlSecretKey: dsn
+
+resources:
+  requests:
+    cpu: 200m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+probes:
+  livenessPath: /healthz
+  readinessPath: /readyz
+
+serviceAccount:
+  name: ""
+  create: true
