@@ -22,6 +22,10 @@ The chart renders one Secret (default name `lens-ingest-token`) with:
 
 - `token` — the shared per-cluster ingest credential. The gateway chart's
   `lens.ingestTokenSecret` references this secret by name, key `token`.
+  An empty `ingestToken.token` self-provisions: an explicitly configured
+  token wins, a token already stored in the live secret is reused across
+  upgrades (never rotated under the gateway sink), and a fresh random
+  token is minted only when there is nothing to reuse.
 - `tokens` — optional comma-separated ingest allowlist; the pod reads this
   key when set, `token` otherwise.
 - `otlp-bindings` — `LENS_OTLP_BINDINGS` JSON (per-cluster OTLP tokens).

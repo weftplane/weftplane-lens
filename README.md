@@ -8,7 +8,7 @@ Part of the [Weftplane](https://github.com/weftplane/weftplane) platform.
 
 ## Status
 
-**v1.0.0** — implemented per [docs/design.md](docs/design.md):
+**v1.0.1** — implemented per [docs/design.md](docs/design.md):
 
 - **usage-v1 ingest** (`internal/ingest`) — `POST /v1/ingest/usage` (§5.2):
   bearer auth, bare-array batches, per-record validation against the frozen

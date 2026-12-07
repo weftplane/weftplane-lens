@@ -1,4 +1,18 @@
-# weftplane-lens — v1.0.0 (2026-11-27)
+# weftplane-lens — changelog
+
+## v1.0.1 (2026-12-05)
+
+Republish of the image and chart from the consolidated post-GA `main`.
+
+### Fixed
+
+- The chart self-provisions the shared ingest token: an explicitly
+  configured token wins, a token already stored in a live secret is
+  reused across upgrades (so it is never rotated under the gateway
+  sink), and a fresh token is minted only when there is nothing to
+  reuse.
+
+## v1.0.0 (2026-11-27)
 
 Observability: token/cost metering ingest and the trace query API.
 

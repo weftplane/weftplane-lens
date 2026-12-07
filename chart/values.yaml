@@ -30,7 +30,10 @@ serviceNames:
 # carrying:
 #   token          — the shared per-cluster credential; the gateway sink
 #                    sends it (gateway chart reads key `token`), and the
-#                    lens allowlist accepts it.
+#                    lens allowlist accepts it. An empty value
+#                    self-provisions: an explicit token wins, a token
+#                    stored in a live secret is reused across upgrades,
+#                    else a random 32-char token is minted.
 #   tokens         — optional comma-separated allowlist for dev clusters
 #                    with several bindings; LENS_INGEST_TOKENS reads this
 #                    key when set, `token` otherwise.

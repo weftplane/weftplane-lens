@@ -1,14 +1,6 @@
 # Weftplane Lens — Design
 
-| Field | Value |
-|---|---|
-| Document | `design.md` |
-| Status | Current — v1.0.0 |
-| Scope | Telemetry ingest (OTel), the token/cost store (single-writer), the Lens query API (C9), deploy-event consumption, redaction/retention/purge, the price book, and the data plane behind Console dashboards and `wftctl` observability views |
-| Parent | `design-platform.md` |
-| Contract ownership | **C9** — agent telemetry semantic conventions + Lens query API (§5, §6) |
-| Siblings | `design-core.md`, `design-registry.md`, `design-operator.md`, `design-gate.md`, `design-fleet.md`, `design-gateway.md` |
-| Design decisions | §12 |
+Status: current — **v1.0.1** ([release](https://github.com/weftplane/weftplane-lens/releases/tag/v1.0.1)). Scope: telemetry ingest (OTel), the token/cost store (single-writer), the Lens query API (**C9** — agent telemetry semantic conventions + the Lens query API, §5–§6), deploy-event consumption, redaction/retention/purge, the price book, and the data plane behind Console dashboards and `wftctl` observability views. Parent design: [design-platform.md](https://github.com/weftplane/weftplane/blob/main/docs/design-platform.md) (in the [umbrella repo](https://github.com/weftplane/weftplane)); siblings: [Core](https://github.com/weftplane/weftplane-core), [Registry](https://github.com/weftplane/weftplane-registry), [Operator](https://github.com/weftplane/weftplane-operator), [Gate](https://github.com/weftplane/weftplane-gate), [Fleet](https://github.com/weftplane/weftplane-fleet), [Gateway](https://github.com/weftplane/weftplane-gateway).
 
 ## Implementation status (v1.0.0)
 
@@ -36,11 +28,11 @@ Sections below describe the full design; where the v1.0.0 implementation differs
 
 ## 1. Purpose
 
-Lens (`weftplane-lens`) is the platform's **telemetry plane**. Per `design-platform.md` §6.1 it owns: OTel ingestion, the trace/tool-call/token/cost store (§4), and the query API (**C9** — agent telemetry semantic conventions + Lens query API). It is the data plane behind the Console's observability dashboards (via Core's proxy) and the CLI's observability views.
+Lens (`weftplane-lens`) is the platform's **telemetry plane**. Per the platform design (§6.1) it owns: OTel ingestion, the trace/tool-call/token/cost store (§4), and the query API (**C9** — agent telemetry semantic conventions + Lens query API). It is the data plane behind the Console's observability dashboards (via Core's proxy) and the CLI's observability views.
 
 This document additionally owns the platform-wide **agent telemetry semantic conventions** (platform §8): the span set `agent.run`, `llm.call`, `tool.call`, `agent.handoff`, and the redaction/retention spec for telemetry at rest (the storage side; the Gateway owns enforcement at emission).
 
-Boundary of responsibility, fixed by `design-platform.md` §5.2 (source-of-truth split):
+Boundary of responsibility, fixed by the platform design §5.2 (source-of-truth split):
 
 | State class | Truth |
 |---|---|
@@ -48,7 +40,7 @@ Boundary of responsibility, fixed by `design-platform.md` §5.2 (source-of-truth
 | Catalog / governance / audit | Postgres — Core (`iam`+`events`) and Gate (`gate`) schemas; **never Lens** (§7.6) |
 | Telemetry (traces, token usage, costs, deploy-event telemetry) | The Lens-owned store — **Lens is the sole writer** |
 
-Lens is designed to consume `io.weftplane.*` CloudEvents from Core for deploy/usage context; at v1.0.0 the consumer seam exists but ships disabled (§3.3 and the Implementation status). Lens never serves policy, budget, or enforcement decisions (§7.6). Its SLO obligations: ingest lag p95 < 10 s (`design-platform.md` §11), ingest quotas with drop-with-metric, and RFC 9457 `429` on quota rejection (§7.5) — the quota machinery is recorded, not built (Implementation status).
+Lens is designed to consume `io.weftplane.*` CloudEvents from Core for deploy/usage context; at v1.0.0 the consumer seam exists but ships disabled (§3.3 and the Implementation status). Lens never serves policy, budget, or enforcement decisions (§7.6). Its SLO obligations: ingest lag p95 < 10 s (the platform design §11), ingest quotas with drop-with-metric, and RFC 9457 `429` on quota rejection (§7.5) — the quota machinery is recorded, not built (Implementation status).
 
 ## 2. Goals and Non-Goals
 
@@ -56,7 +48,7 @@ Lens is designed to consume `io.weftplane.*` CloudEvents from Core for deploy/us
 
 | # | Goal |
 |---|---|
-| 1 | Ingest OTel telemetry (OTLP) from agent runtimes and Gateway proxy-side metering with p95 ingest lag < 10 s (`design-platform.md` §11). |
+| 1 | Ingest OTel telemetry (OTLP) from agent runtimes and Gateway proxy-side metering with p95 ingest lag < 10 s (the platform design §11). |
 | 2 | Guarantee cost data even for non-instrumented agents: the Gateway-metered fallback path produces attribution records in the same store and schema. |
 | 3 | Attribute token spend per workspace → project → release digest → day, reconcilable against provider-reported usage within 5% (§6.3). |
 | 4 | Deny-by-default query authorization with artifact-visibility-style telemetry scoping: workspace/project scoping on every read (§7.3). |
@@ -71,8 +63,8 @@ Lens is designed to consume `io.weftplane.*` CloudEvents from Core for deploy/us
 |---|---|---|
 | 1 | Durable audit storage. `wftctl audit` and `/v1/audit` read Core's `events.audit_log` (C1) and Gate's decision chain (C6) — never Lens (§7.6). | Audit demands hash chains + external anchors; the telemetry store is the wrong tool. |
 | 2 | Policy decisions, budget enforcement, or serving enforcement-path reads (spend-to-date lookups for Gateway budgeting). | Gate/Gateway own runtime enforcement; Lens is post-hoc analytics (§7.6). |
-| 3 | Emitting `io.weftplane.*` events. Core owns the event hub (C11); hub-and-spoke (`design-platform.md` §6.3) forbids spoke→Core calls. Lens exposes API state (e.g., purge status) that Core turns into events. | Layering. |
-| 4 | Log storage/streaming. `wftctl logs` is Core's LogSource (`design-core.md` §5.7) — pod logs never pass through Lens. | Overlap with traces is incidental, not a store. |
+| 3 | Emitting `io.weftplane.*` events. Core owns the event hub (C11); hub-and-spoke (the platform design §6.3) forbids spoke→Core calls. Lens exposes API state (e.g., purge status) that Core turns into events. | Layering. |
+| 4 | Log storage/streaming. `wftctl logs` is Core's LogSource (the Core design §5.7) — pod logs never pass through Lens. | Overlap with traces is incidental, not a store. |
 | 5 | Metric scraping/long-term Prometheus storage. Standard K8s/Go runtime metrics stay in each service's `/metrics`. | The platform telemetry scope is agent telemetry. |
 | 6 | Console UI. Lens serves data via Core proxy only. | C9 consumers. |
 | 7 | Model/host provider keys or any secret material. Lens has no secret reads (`secrets: none`, §7.7). | Provider-key custody is the Gateway's. |
@@ -118,7 +110,7 @@ At **v1.0.0** this ships as **one binary with native OTLP receivers** (no custom
 
 ### 3.2 Deployment modes and data paths
 
-Mapping to the topology set (`design-platform.md` §7) and request paths (§6.2):
+Mapping to the topology set (the platform design §7) and request paths (§6.2):
 
 | Topology | Ingest path | Store | Collector DaemonSet |
 |---|---|---|---|
@@ -127,13 +119,13 @@ Mapping to the topology set (`design-platform.md` §7) and request paths (§6.2)
 | T2 — Mgmt + workload | agent → local collector DaemonSet → egress OTLP → `lens-ingest` | management cluster | yes (`weftplane-lens-collector`) |
 | T3 — Split data plane | as T2 | externalized store (managed or replicated) | yes |
 
-- **Data path (§6.2.3):** telemetry is agent/collector → `lens-ingest`; it never traverses Core (Core "meters nothing, sees nothing" — `design-core.md` §3.4).
+- **Data path (§6.2.3):** telemetry is agent/collector → `lens-ingest`; it never traverses Core (Core "meters nothing, sees nothing" — the Core design §3.4).
 - **Control path (§6.2.1):** human reads are Console/CLI → Core (C1 proxy routes, §5.5) → `lens-api` (§5.4).
-- **Egress-only rule:** the T2 collector is outbound-only from the workload cluster, consistent with the trust-boundary rule (`design-platform.md` §4); it authenticates with a per-cluster ingest token (§7.1) and its payload is redacted at the edge.
+- **Egress-only rule:** the T2 collector is outbound-only from the workload cluster, consistent with the trust-boundary rule (the platform design §4); it authenticates with a per-cluster ingest token (§7.1) and its payload is redacted at the edge.
 
 ### 3.3 Event consumption from Core
 
-Lens consumes `io.weftplane.*` CloudEvents emitted by Core (`design-core.md` §5.6, C11) for deploy/usage context: `release.created`, `release.reconciled`, `release.failed`, `artifact.published`, `agent.connected`, `agent.disconnected`. Transport: an internal **ConnectRPC server stream from Core to Lens** on 9443 — hub-and-spoke (`design-platform.md` §6.3) forbids spoke→Core calls, so Lens neither polls Core's Postgres `events` table nor registers a webhook subscription. Semantics: at-least-once, per-type ordered by event time, with a Lens-held cursor; on reconnect the consumer replays from the cursor against Core's retained events. Lens is a *consumer*, never a store of record for events: rows land in `lens.deploy_events` as operational telemetry (§7.6).
+Lens consumes `io.weftplane.*` CloudEvents emitted by Core (the Core design §5.6, C11) for deploy/usage context: `release.created`, `release.reconciled`, `release.failed`, `artifact.published`, `agent.connected`, `agent.disconnected`. Transport: an internal **ConnectRPC server stream from Core to Lens** on 9443 — hub-and-spoke (the platform design §6.3) forbids spoke→Core calls, so Lens neither polls Core's Postgres `events` table nor registers a webhook subscription. Semantics: at-least-once, per-type ordered by event time, with a Lens-held cursor; on reconnect the consumer replays from the cursor against Core's retained events. Lens is a *consumer*, never a store of record for events: rows land in `lens.deploy_events` as operational telemetry (§7.6).
 
 *(Recorded: at v1.0.0 the consumer seam exists — a `Consumer` interface plus the `deploy_events` write path — and ships disabled until Core's stream lands. See Implementation status.)*
 
@@ -150,12 +142,12 @@ Lens consumes `io.weftplane.*` CloudEvents emitted by Core (`design-core.md` §5
 The telemetry store is Lens-owned (platform §5.2 assigns "traces, token usage, costs" to Lens ingest as sole writer). The **single-writer principle** is enforced at three layers:
 
 1. **DB roles.** `lens_writer` — INSERT (+ schema DDL during migrations) held **only** by Lens components; `lens_reader` — SELECT-only, disabled by default (§7.4); no other component's credentials can write the schema. Core/Gate/Registry roles have no Lens grants, and Lens has no grants outside `lens`.
-2. **NetworkPolicy** (default-deny, `design-platform.md`): only Lens pods may dial the store's port range (§7.4).
+2. **NetworkPolicy** (default-deny, the platform design): only Lens pods may dial the store's port range (§7.4).
 3. **API surface.** All supported reads go through the C9 query API (§5.4); the `lens_reader` SQL role is an escape hatch, not an interface (§5.5).
 
 *(Recorded hardening: v1.0.0 ships the store-boundary discipline — a Lens-owned schema accessed with Lens's own DSN — while the explicit role split and NetworkPolicy layer are the recorded path. See Implementation status.)*
 
-UUIDs are UUIDv7 (time-ordered, matching `design-core.md` §4 convention). Hot filter columns (`model`, `provider`, `release_digest`, …) are materialized as real columns; free-form OTel attributes stay JSON-encoded strings (columnar extraction via materialized columns where a filter is hot).
+UUIDs are UUIDv7 (time-ordered, matching the Core design §4 convention). Hot filter columns (`model`, `provider`, `release_digest`, …) are materialized as real columns; free-form OTel attributes stay JSON-encoded strings (columnar extraction via materialized columns where a filter is hot).
 
 ### 4.2 Store DDL
 
@@ -327,7 +319,7 @@ order by (workspace_id, requested_at)
 ttl requested_at + interval 25 month;
 ```
 
-`lens.ingest_credentials` (§7.1) is omitted from the sketch for brevity: a small Lens-owned table managed by `lens-api` storing SHA-256 token hashes (same pattern as `iam.api_tokens`, `design-core.md` §4.1) plus cluster label and revocation timestamp.
+`lens.ingest_credentials` (§7.1) is omitted from the sketch for brevity: a small Lens-owned table managed by `lens-api` storing SHA-256 token hashes (same pattern as `iam.api_tokens`, the Core design §4.1) plus cluster label and revocation timestamp.
 
 ### 4.3 Retention tiers and TTL
 
@@ -353,7 +345,7 @@ Workspace tiers are read from the workspace's telemetry settings (Core-owned `wo
 
 **The versioned ingestion schema.** The metering attribute set Lens requires is published as a versioned contract — **ingestion schema v1**. Producers stamp `weftplane.ingest.schema_version = 1` on each span; unknown majors are **dropped with a metric** (`lens_ingest_schema_rejected_total{version}`) and reported via `partial_success`, never a retryable transport error — additive evolution within a major, breaking changes bump the major (same policy as C11). The Gateway's usage records carry the parallel frozen contract `usage_schema_version = 1` (§5.2).
 
-Required attributes per **`llm.call`** record (span or Gateway metering record — the *consumer side* of the metering contract; **the producer-side binding — how the Gateway emits/stamps these on proxied calls — is owned by `design-gateway.md` (C8)**):
+Required attributes per **`llm.call`** record (span or Gateway metering record — the *consumer side* of the metering contract; **the producer-side binding — how the Gateway emits/stamps these on proxied calls — is owned by the Gateway design (C8)**):
 
 | Attribute | Type | Notes |
 |---|---|---|
@@ -381,7 +373,7 @@ Two producers emit metering data (platform §8):
 1. **Agent spans (primary):** instrumented runtimes emit `llm.call`/`tool.call` spans; the Gateway injects the §5.1 attributes even for non-instrumented agents — this **proxy-side metering is the fallback path that guarantees cost data** and the *fallback source of truth* for token counts (platform R4).
 2. **Gateway-metered aggregates (volume escape hatch):** where per-span emission is too hot, the Gateway may emit **1-minute aggregate records** — `weftplane.ingest.aggregate = 1`, carrying bucket start, window (60 s), release digest, model, provider, token sums, request count — one row per `(release_digest, model, window)`. Aggregates carry `token_source=estimated` unless the provider returned usage per call. *(Recorded: not built at v1.0.0 — Implementation status.)*
 
-Rules: per-request records are preferred and are the only form that participates in trace correlation and the 5% reconciliation view (§6.3); aggregates are accepted into the usage store with `dedup_key = {bucket_start}:{release_digest}:{model}:agg` and never silently mixed with per-request dedup keys. Producer-side emission mechanics (span creation vs log-record vs metrics; attribute stamping on proxied calls) are `design-gateway.md`'s (C8); this doc fixes only what Lens requires and accepts.
+Rules: per-request records are preferred and are the only form that participates in trace correlation and the 5% reconciliation view (§6.3); aggregates are accepted into the usage store with `dedup_key = {bucket_start}:{release_digest}:{model}:agg` and never silently mixed with per-request dedup keys. Producer-side emission mechanics (span creation vs log-record vs metrics; attribute stamping on proxied calls) are the Gateway design's (C8); this doc fixes only what Lens requires and accepts.
 
 **usage-v1 records.** The Gateway's metering payload — one JSON record per provider attempt, MCP tool call, or A2A hop — is the frozen producer contract (`api/schemas/usage-v1.json`, vendored here and pinned by `api/fixtures/`): required identity fields (`workspace_id`, `release{cluster,namespace,name,digest}` with a `sha256:` digest), the class-conditional provider set (`model` ⇒ `anthropic|openai|azure-openai`; `mcp` ⇒ `mcp`; `a2a` ⇒ `a2a`), required non-negative `tokens_in`/`tokens_out`, and `usage_source` ∈ `provider-reported|estimated`. Records arrive as a bare JSON array with bearer auth; the ack is write-through (§5.3).
 
@@ -536,7 +528,7 @@ Failure semantics: verification mismatch → `failed` status + retry with backof
 
 ### 7.1 Ingest authentication and identity
 
-Ingest clients authenticate with **bearer ingest tokens**. At v1.0.0 credentials are provisioned statically — the chart renders a Secret (`token`, or a `tokens` allowlist; `LENS_INGEST_TOKENS` env) and per-cluster OTLP bindings (`LENS_OTLP_BINDINGS` JSON mapping token → cluster + workspace). The recorded evolution adds a mint/rotate/revoke API surfaced via the Core proxy (`POST /v1/lens/ingest_tokens` — platform admin; carries cluster label, expiry, revocation). This keeps Lens self-contained (no dependence on the platform CA's agent identity class, which `design-core.md` §7.3 scopes to hub methods). Comparison is constant-time over SHA-256 digests so token length leaks nothing.
+Ingest clients authenticate with **bearer ingest tokens**. At v1.0.0 credentials are provisioned statically — the chart renders a Secret (`token`, or a `tokens` allowlist; `LENS_INGEST_TOKENS` env) and per-cluster OTLP bindings (`LENS_OTLP_BINDINGS` JSON mapping token → cluster + workspace). The recorded evolution adds a mint/rotate/revoke API surfaced via the Core proxy (`POST /v1/lens/ingest_tokens` — platform admin; carries cluster label, expiry, revocation). This keeps Lens self-contained (no dependence on the platform CA's agent identity class, which the Core design §7.3 scopes to hub methods). Comparison is constant-time over SHA-256 digests so token length leaks nothing.
 
 Identity stamping: for OTLP, `weftplane.cluster` and the workspace are **stamped server-side from the authenticated binding** — a client-supplied cluster attribute is overwritten (spoofed cross-cluster telemetry would poison per-cluster quotas and the rollout-abort signal). The recorded collector DaemonSet forwards agent telemetry as a pass-through; agent identity inside spans (`k8s.*` resource attributes) is best-effort and never privileged. The usage-v1 path carries `release.cluster` verbatim from the Gateway (post-redaction, inside the trust boundary).
 
@@ -557,11 +549,11 @@ Lens treats upstream enforcement as **defense-in-depth, never trust**: the inges
 **A principal sees only the telemetry of workspaces/projects its credentials cover.** A viewer in workspace A querying workspace B's usage gets `403 telemetry-scope-denied` — there is no cross-workspace telemetry aggregation UI (platform-level rollups are a platform-admin capability via `platform`-scope bindings, evaluated identically).
 
 - Enforcement point 1 — Core (§5.5): resolves principal + RoleBindings (deny-by-default), forwards the asserted scopes. *(Recorded; the implemented path is the scope set carried by the bearer token itself.)*
-- Enforcement point 2 — Lens (authoritative for data): re-validates that every workspace/project filter in the query is contained in the asserted scopes; containment follows the platform scope model (`platform ⊃ workspace ⊃ project ⊃ resource`, `design-core.md` §6.2). Default when a caller has no matching scope: **deny**. Unauthenticated: nothing (no public Lens endpoints — `/healthz`, `/readyz`, and `/metrics` are the only unauthenticated surfaces, on the ops port).
+- Enforcement point 2 — Lens (authoritative for data): re-validates that every workspace/project filter in the query is contained in the asserted scopes; containment follows the platform scope model (`platform ⊃ workspace ⊃ project ⊃ resource`, the Core design §6.2). Default when a caller has no matching scope: **deny**. Unauthenticated: nothing (no public Lens endpoints — `/healthz`, `/readyz`, and `/metrics` are the only unauthenticated surfaces, on the ops port).
 - Oracle-free denial: `403 telemetry-scope-denied` is evaluated before any data-dependent computation and is **byte-identical** whether the named workspace/project exists or has telemetry — scope denial is not a cross-workspace existence oracle.
 - Service identities: the internal token class gets only `QueryErrorRate`, release-scoped; the human class gets the full query set on behalf of authenticated principals. Internal calls are **not** an authz bypass — every query carries an explicit scope, and a query without scope is denied.
 
-Reads of audit data are a different API entirely (`/v1/audit`, Core, roles `admin`/`auditor` — `design-core.md` §5.2); Lens grants nothing audit-shaped.
+Reads of audit data are a different API entirely (`/v1/audit`, Core, roles `admin`/`auditor` — the Core design §5.2); Lens grants nothing audit-shaped.
 
 ### 7.4 Single-writer enforcement
 
@@ -599,7 +591,7 @@ Platform amendment A2 splits durable audit: Core owns platform/IAM/orchestration
 
 - `wftctl audit` reads Core's `/v1/audit` (C1); Lens exposes no audit endpoints.
 - `lens.deploy_events` and the purge ledger are operational telemetry — no hash chain, no write-ahead ordering, no external anchor, and no audit-shaped read API. They must not be presented (in Console or CLI) as audit history.
-- Lens's own mutations (price book, purge, ingest-token lifecycle) are audited **by Core** as proxied C1 requests (write-ahead per `design-core.md` §6.8) — Lens does not self-audit.
+- Lens's own mutations (price book, purge, ingest-token lifecycle) are audited **by Core** as proxied C1 requests (write-ahead per the Core design §6.8) — Lens does not self-audit.
 - Lens's DB role holds no UPDATE/DELETE beyond purge job paths (`lens_writer` INSERT + DDL; purge executes via bounded mutations, itself ledger-recorded).
 
 Rationale: audit requires guarantees (external anchors, INSERT-only roles) that a high-volume telemetry store would violate by design; conflating them would either weaken audit or cripple telemetry.
@@ -626,7 +618,7 @@ Platform RBAC rows (Core's permission matrix): new actions `telemetry.read` (gra
 | Repudiation | "I never requested that purge" | Core write-ahead audit of purge requests; the purge ledger is operational corroboration only (§7.6) |
 | Elevation | Lens SA reads secrets or CRs | §7.7 — no Kubernetes API access; DSN via `secretKeyRef` |
 
-Inherited assumptions from the platform trust model (`design-platform.md` §4): the management plane is trusted; tenants are untrusted; Lens extends the model with "telemetry producers are untrusted content sources" — everything they emit is data, validated and redacted, never instructions (the platform's prompt-as-data rule applies to telemetry pipelines too).
+Inherited assumptions from the platform trust model (the platform design §4): the management plane is trusted; tenants are untrusted; Lens extends the model with "telemetry producers are untrusted content sources" — everything they emit is data, validated and redacted, never instructions (the platform's prompt-as-data rule applies to telemetry pipelines too).
 
 ## 8. Testing strategy
 
@@ -646,7 +638,7 @@ The v1.0.0 suite covers the contract-fixture pin, the store integration suite (t
 
 ### 9.1 Packaging, ports, and topology
 
-- **Packaging:** the `weftplane-lens` chart (installable standalone; umbrella default) — one Deployment running the `lens` binary with the `lens-ingest` (4318/4317/8081) and `lens-api` (9443) Services in front, a single token Secret with fail-guards on every token-bearing reference, and `automountServiceAccountToken: false`. The recorded `weftplane-lens-collector` chart (user-cluster DaemonSet, T2+) ships separately. Images `ghcr.io/weftplane/weftplane-lens`, multi-arch, cosign-signed.
+- **Packaging:** the `weftplane-lens` chart (installable standalone; umbrella default) — one Deployment running the `lens` binary with the `lens-ingest` (4318/4317/8081) and `lens-api` (9443) Services in front, a single token Secret with fail-guards on every token-bearing reference, and `automountServiceAccountToken: false`. The recorded `weftplane-lens-collector` chart (user-cluster DaemonSet, T2+) ships separately. Images `ghcr.io/weftplane/weftplane-lens`, multi-arch; cosign signing is recorded but not shipped at v1.0.1 — there is no published cosign/SBOM verification story for the released images.
 - **Ports:** 4317 OTLP/gRPC, 4318 OTLP/HTTP + usage-v1 (ingest), 9443 ConnectRPC (query), 8081 ops (`/healthz`, `/readyz`, `/metrics`).
 - **Config:** env + `secretKeyRef` only — `LENS_DATABASE_URL` (Postgres DSN; the `lens` schema, expand-only embedded migrations apply at boot), `LENS_INGEST_TOKENS`, `LENS_OTLP_BINDINGS`, `LENS_QUERY_TOKENS`, `LENS_CURSOR_KEY`. Fail-closed rules: no DSN or no ingest token ⇒ exit 1; no query tokens ⇒ the 9443 listener never opens (ingest stays up); a malformed token payload or a cursor key < 32 chars ⇒ exit 1.
 - **Backups:** store snapshots + restore drills; PITR is *not* an SLO for telemetry, but rollup tables must survive restore.
@@ -654,7 +646,7 @@ The v1.0.0 suite covers the contract-fixture pin, the store integration suite (t
 
 ### 9.2 Capacity model
 
-`design-platform.md` §7 defers the capacity model here ("telemetry is the dominant load"). Model:
+The platform design §7 defers the capacity model here ("telemetry is the dominant load"). Model:
 
 ```
 spans/day        = releases × runs/day/release × spans/run
