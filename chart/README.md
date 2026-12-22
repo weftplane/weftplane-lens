@@ -46,8 +46,10 @@ set `ingestToken.create=false` and keep the key names above.
 ## Database
 
 `database.url` (inline, dev convention: visible dev-only password) or
-`database.urlSecret` (+ `urlSecretKey`, default `dsn`) — exactly one.
-The platform's schema+DSN pass provisions the dev DSN.
+`database.urlSecret` (+ `urlSecretKey`, default `dsn`). The chart requires at
+least one: `database.url` takes precedence when set, otherwise
+`database.urlSecret` is used. The platform's schema+DSN pass provisions the
+dev DSN.
 
 ## Query API gating
 
