@@ -42,7 +42,7 @@
 - Edge collector DaemonSet chart (`charts/weftplane-lens-collector`) with
   redaction, batching, persistent file-storage queue, retry, health checks,
   and hostPort options.
-- Documentation: design status retitled v1.0.0–v1.0.1, implementation status
+- Documentation: design status retitled current — v1.0.2, implementation status
   refreshed, open questions given dispositions, README badges/pitch/install
   docs, and chart README values table.
 
