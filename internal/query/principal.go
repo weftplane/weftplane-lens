@@ -31,20 +31,25 @@ var ErrScopeDenied = errors.New("https://weftplane.io/problems/telemetry-scope-d
 //     explicit project filter outside the set is a denial. A workspace
 //     scope alone covers all projects within it.
 type Principal struct {
-	Class      string
-	Platform   bool
-	Workspaces map[string]bool
-	Projects   map[string]bool
+	ID             string
+	Class          string
+	Platform       bool
+	TelemetryAdmin bool
+	Workspaces     map[string]bool
+	Projects       map[string]bool
 }
 
 // NewPrincipal parses scope strings, failing closed on any unknown
-// format. Scopes: "platform", "workspace:{uuid}", "project:{uuid}".
+// format. Scopes: "platform", "telemetry.admin", "workspace:{uuid}",
+// "project:{uuid}".
 func NewPrincipal(scopes []string) (Principal, error) {
 	p := Principal{Workspaces: map[string]bool{}, Projects: map[string]bool{}}
 	for _, s := range scopes {
 		switch {
 		case s == "platform":
 			p.Platform = true
+		case s == "telemetry.admin":
+			p.TelemetryAdmin = true
 		case strings.HasPrefix(s, "workspace:"):
 			if !uuidShape(strings.TrimPrefix(s, "workspace:")) {
 				return Principal{}, fmt.Errorf("query: scope %q needs a uuid workspace id", "workspace:...")

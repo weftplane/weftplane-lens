@@ -39,3 +39,20 @@ tokens
 token
 {{- end -}}
 {{- end }}
+
+{{- define "weftplane-lens.json" -}}
+{{- if kindIs "string" . -}}
+{{- . -}}
+{{- else -}}
+{{- toJson . -}}
+{{- end -}}
+{{- end }}
+
+{{/* Preserve fractional numeric values and integers without truncation. */}}
+{{- define "weftplane-lens.scalar" -}}
+{{- if kindIs "string" . -}}
+{{- . -}}
+{{- else -}}
+{{- toJson . -}}
+{{- end -}}
+{{- end }}

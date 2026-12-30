@@ -7,23 +7,31 @@ import (
 	"fmt"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 
 	"github.com/weftplane/weftplane-lens/internal/ingest"
 	"github.com/weftplane/weftplane-lens/internal/metrics"
+	"github.com/weftplane/weftplane-lens/internal/quota"
+	"github.com/weftplane/weftplane-lens/internal/settings"
 	"github.com/weftplane/weftplane-lens/internal/store"
 )
 
-// Store is the write-through persistence boundary for spans.
+// Store is the write-through persistence boundary for spans, aggregate
+// metering rows, and opt-in bodies.
 type Store interface {
 	InsertSpans(ctx context.Context, rows []store.SpanRow) (int, error)
+	InsertUsageRecords(ctx context.Context, rows []store.UsageRow) (int, error)
+	InsertSpanBodies(ctx context.Context, rows []store.SpanBodyRow) (int, error)
 }
 
 // maxUnboundWarns bounds the fingerprint dedup table; past it, new
@@ -38,6 +46,8 @@ type Service struct {
 	store    Store
 	bindings []Binding
 	logger   *slog.Logger
+	limiter  *quota.Limiter
+	settings *settings.Cache
 
 	unboundMu sync.Mutex
 	unbound   map[string]bool // token fingerprints already warned about
@@ -45,6 +55,38 @@ type Service struct {
 
 func New(st Store, bindings []Binding, logger *slog.Logger) *Service {
 	return &Service{store: st, bindings: bindings, logger: logger}
+}
+
+// SetLimiter enables the per-pod ingest quota gate.
+func (s *Service) SetLimiter(l *quota.Limiter) { s.limiter = l }
+
+// SetSettings enables opt-in body capture via the workspace settings cache.
+func (s *Service) SetSettings(c *settings.Cache) { s.settings = c }
+
+func countSpans(req *collectorpb.ExportTraceServiceRequest) int64 {
+	var n int64
+	for _, rs := range req.GetResourceSpans() {
+		for _, ss := range rs.GetScopeSpans() {
+			n += int64(len(ss.GetSpans()))
+		}
+	}
+	return n
+}
+
+// checkQuota atomically admits the whole export across cluster/workspace
+// span and byte dimensions. All-or-nothing avoids partial writes when a
+// dimension is tight.
+func (s *Service) checkQuota(req *collectorpb.ExportTraceServiceRequest, b *Binding) (quota.Decision, bool) {
+	if s.limiter == nil {
+		return quota.Decision{Allowed: true}, false
+	}
+	d := s.limiter.Allow(quota.Request{
+		Cluster:   b.Cluster,
+		Workspace: b.WorkspaceID,
+		Spans:     countSpans(req),
+		Bytes:     int64(proto.Size(req)),
+	})
+	return d, !d.Allowed
 }
 
 // Export validates, stamps, and persists one export request. Invalid
@@ -58,6 +100,13 @@ func (s *Service) Export(ctx context.Context, req *collectorpb.ExportTraceServic
 		s.noteUnbound("grpc", token)
 		return nil, status.Error(codes.Unauthenticated, "a valid per-cluster ingest token is required")
 	}
+	if d, denied := s.checkQuota(req, b); denied {
+		secs := quota.RetryAfterSeconds(d.RetryAfter)
+		_ = grpc.SetTrailer(ctx, metadata.Pairs("retry-after", strconv.Itoa(secs)))
+		metrics.QuotaRejected.WithLabelValues(d.Scope).Inc()
+		return nil, status.Errorf(codes.ResourceExhausted,
+			"ingest quota exceeded (%s); retry after %d seconds", d.Scope, secs)
+	}
 	_, rejects, err := s.persist(ctx, req, b)
 	if err != nil {
 		s.logger.Error("span write-through failed", "err", err)
@@ -70,20 +119,45 @@ func (s *Service) Export(ctx context.Context, req *collectorpb.ExportTraceServic
 }
 
 // persist is the shared transport pipeline: convert (scrub, stamp,
-// validate) then write-through. Both gRPC and HTTP take this exact
-// ordering.
+// validate, split aggregates/bodies) then write-through. Both gRPC and
+// HTTP take this exact ordering. Metrics move only after every row class
+// is durably persisted.
 func (s *Service) persist(ctx context.Context, req *collectorpb.ExportTraceServiceRequest, b *Binding) (int, []IngestReject, error) {
-	rows, rejects := ConvertSpans(req, b)
-	if len(rows) == 0 {
-		return 0, rejects, nil
+	c := Convert(req, b, ConvertOptions{Settings: s.settings})
+	spanInserted, usageInserted, bodyInserted := 0, 0, 0
+	if len(c.Spans) > 0 {
+		n, err := s.store.InsertSpans(ctx, c.Spans)
+		if err != nil {
+			return 0, nil, err
+		}
+		spanInserted = n
 	}
-	inserted, err := s.store.InsertSpans(ctx, rows)
-	if err != nil {
-		return 0, nil, err
+	if len(c.Bodies) > 0 {
+		n, err := s.store.InsertSpanBodies(ctx, c.Bodies)
+		if err != nil {
+			return 0, nil, err
+		}
+		bodyInserted = n
 	}
-	metrics.SpansAccepted.Add(float64(len(rows)))
-	metrics.SpansDuplicates.Add(float64(len(rows) - inserted))
-	return inserted, rejects, nil
+	if len(c.Usage) > 0 {
+		n, err := s.store.InsertUsageRecords(ctx, c.Usage)
+		if err != nil {
+			return 0, nil, err
+		}
+		usageInserted = n
+	}
+	if len(c.Spans) > 0 {
+		metrics.SpansAccepted.Add(float64(len(c.Spans)))
+		metrics.SpansDuplicates.Add(float64(len(c.Spans) - spanInserted))
+	}
+	if len(c.Bodies) > 0 {
+		metrics.SpanBodiesStored.Add(float64(bodyInserted))
+	}
+	if len(c.Usage) > 0 {
+		metrics.UsageAccepted.Add(float64(len(c.Usage)))
+		metrics.UsageDuplicates.Add(float64(len(c.Usage) - usageInserted))
+	}
+	return len(c.Spans), c.Rejects, nil
 }
 
 // bindingFromCtx resolves the bearer token from gRPC metadata, returning

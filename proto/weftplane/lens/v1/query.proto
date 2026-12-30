@@ -24,19 +24,42 @@ service LensQuery {
   // Filter spans by time range, release, name, status, model; keyset
   // pagination via the opaque 24h cursor.
   rpc QueryTraces(QueryTracesRequest) returns (QueryTracesResponse);
-  // Full span tree for one trace, ordered by (ts, span_id).
+  // Full span tree for one trace, ordered by (ts, span_id); opt-in
+  // redacted bodies are returned alongside the spans when stored.
   rpc GetTrace(GetTraceRequest) returns (GetTraceResponse);
   // Deduplicated token records THROUGH the token_usage precedence view
   // (§5.3) — never raw tables; optional group-by rollups.
   rpc QueryTokenUsage(QueryTokenUsageRequest) returns (QueryTokenUsageResponse);
   // Cost attribution rollups (§6.3): workspace → project → release → day.
   rpc QueryCostRollup(QueryCostRollupRequest) returns (QueryCostRollupResponse);
+  // Release telemetry timeline from the deploy-event consumer (§3.3).
+  rpc QueryDeployEvents(QueryDeployEventsRequest) returns (QueryDeployEventsResponse);
   // Per-release agent-span-estimated vs provider-reported deltas (S4).
-  // Lens serves deltas only — the 5% judgment is the S4 eval leg.
+  // Lens serves reconciliation deltas only — the 5% judgment is the S4
+  // eval leg; Lens has no eval-scorecard or grading feature.
   rpc QueryReconciliation(QueryReconciliationRequest) returns (QueryReconciliationResponse);
   // Error-rate time series per release/cluster. INTERNAL-ONLY: the
   // sa/fleet allowlist (S5); human-class principals are denied.
   rpc QueryErrorRate(QueryErrorRateRequest) returns (QueryErrorRateResponse);
+  // Price-book management (§5.6): platform-admin only, effective-dated
+  // rows with monotonic valid_from and no overlapping effective ranges.
+  rpc PutPriceEntry(PutPriceEntryRequest) returns (PutPriceEntryResponse);
+  rpc ListPriceEntries(ListPriceEntriesRequest) returns (ListPriceEntriesResponse);
+  // GDPR-style delete (§5.7): requires the telemetry.admin capability scope
+  // or platform scope, plus workspace/project containment. The purge runs
+  // asynchronously; poll GetPurgeStatus for completion.
+  rpc RequestPurge(RequestPurgeRequest) returns (RequestPurgeResponse);
+  rpc GetPurgeStatus(GetPurgeStatusRequest) returns (GetPurgeStatusResponse);
+  // Internal event-stream consumer transport (§3.3): Core streams
+  // io.weftplane.* CloudEvents to Lens; unknown majors are skipped
+  // without advancing the Lens-held cursor, invalid payloads are dropped
+  // with a metric. INTERNAL-CLASS ONLY.
+  rpc IngestDeployEvents(stream DeployEventEnvelope) returns (IngestDeployEventsResponse);
+  // Internal push of workspace telemetry settings (store_bodies opt-in +
+  // retention tier, §4.3). INTERNAL-CLASS ONLY; pushed entries expire
+  // after 60s and fail closed (bodies off, 7-day tier), while env-seeded
+  // LENS_WORKSPACE_SETTINGS entries are static and do not expire.
+  rpc PutWorkspaceTelemetrySettings(PutWorkspaceTelemetrySettingsRequest) returns (PutWorkspaceTelemetrySettingsResponse);
 }
 
 // Half-open window: ts >= start AND ts < end. An unset bound is open.
@@ -70,6 +93,7 @@ message GetTraceRequest {
 
 message GetTraceResponse {
   repeated Span spans = 1;
+  repeated SpanBody bodies = 2;
 }
 
 // Span mirrors the lens.spans row (§4.2); attributes/resource_attributes
@@ -93,6 +117,20 @@ message Span {
   optional string project_id = 16;
   google.protobuf.Struct attributes = 17;
   google.protobuf.Struct resource_attributes = 18;
+}
+
+// Opt-in redacted request/response body (§7.2). Bodies are only stored
+// when the workspace's 60s-fresh telemetry settings opt in; the stored
+// text is redacted with redaction_ruleset and truncated at 16 KiB.
+message SpanBody {
+  string trace_id = 1;
+  string span_id = 2;
+  string kind = 3; // prompt | completion | tool_input | tool_output
+  string body = 4;
+  int32 redaction_ruleset = 5;
+  int64 char_count = 6;
+  bool truncated = 7;
+  google.protobuf.Timestamp ts = 8;
 }
 
 enum GroupBy {
@@ -142,6 +180,8 @@ message TokenUsageRecord {
   optional int64 cost_micros = 15;
   optional string cost_currency = 16;
   string source_kind = 17; // "usage_record" | "span"
+  bool aggregate = 18;     // 1-minute Gateway aggregate record (§5.2)
+  int64 requests = 19;     // request_count for aggregate rows; 0 otherwise
 }
 
 // Aggregated token usage; only the requested group dimensions are
@@ -154,6 +194,7 @@ message TokenUsageGroup {
   int64 tokens_in = 5;
   int64 tokens_out = 6;
   int64 records = 7;
+  int64 requests = 8;
 }
 
 message QueryCostRollupRequest {
@@ -179,6 +220,37 @@ message CostGroup {
   int64 cost_micros = 4;
   string currency = 5;
   int64 records = 6;
+}
+
+message QueryDeployEventsRequest {
+  string workspace = 1;
+  string release_namespace = 2;
+  string release_name = 3;
+  TimeRange time_range = 4;
+  optional string project_id = 5;
+  int32 page_size = 6;
+  string page_token = 7;
+}
+
+message QueryDeployEventsResponse {
+  repeated DeployEvent events = 1;
+  string next_page_token = 2;
+}
+
+// DeployEvent mirrors lens.deploy_events (§3.3): operational telemetry,
+// not audit (§7.6).
+message DeployEvent {
+  string event_id = 1;
+  google.protobuf.Timestamp event_time = 2;
+  string type = 3;
+  int32 wefteventversion = 4;
+  string workspace_id = 5;
+  optional string project_id = 6;
+  string release_namespace = 7;
+  string release_name = 8;
+  string release_digest = 9;
+  string cluster = 10;
+  google.protobuf.Struct data = 11;
 }
 
 message QueryReconciliationRequest {
@@ -226,4 +298,118 @@ message ErrorRateBucket {
   google.protobuf.Timestamp bucket_start = 1;
   int64 total = 2;
   int64 errored = 3;
+}
+
+message PriceEntry {
+  int64 id = 1;
+  string provider = 2;
+  string model = 3;
+  string unit = 4; // input_token | output_token | request
+  int64 micros_per_unit = 5;
+  string currency = 6;
+  google.protobuf.Timestamp valid_from = 7;
+  google.protobuf.Timestamp valid_to = 8; // unset = open-ended
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message PutPriceEntryRequest {
+  string provider = 1;
+  string model = 2;
+  string unit = 3;
+  int64 micros_per_unit = 4;
+  string currency = 5;
+  google.protobuf.Timestamp valid_from = 6;
+  google.protobuf.Timestamp valid_to = 7;
+}
+
+message PutPriceEntryResponse {
+  PriceEntry entry = 1;
+}
+
+message ListPriceEntriesRequest {
+  string provider = 1;
+  string model = 2;
+  string unit = 3;
+  google.protobuf.Timestamp as_of = 4;
+  int32 page_size = 5;
+  string page_token = 6;
+}
+
+message ListPriceEntriesResponse {
+  repeated PriceEntry entries = 1;
+  string next_page_token = 2;
+}
+
+message PurgeScope {
+  optional string project_id = 1;
+  string release_digest = 2;
+  repeated string trace_ids = 3;
+  google.protobuf.Timestamp start = 4;
+  google.protobuf.Timestamp end = 5;
+}
+
+message RequestPurgeRequest {
+  string workspace = 1;
+  PurgeScope scope = 2;
+}
+
+message RequestPurgeResponse {
+  PurgeStatus purge = 1;
+}
+
+message GetPurgeStatusRequest {
+  string workspace = 1;
+  string purge_id = 2;
+}
+
+message GetPurgeStatusResponse {
+  PurgeStatus purge = 1;
+}
+
+message PurgeStatus {
+  string purge_id = 1;
+  string workspace_id = 2;
+  string status = 3; // pending | running | completed | failed
+  PurgeScope scope = 4;
+  map<string, int64> rows_deleted = 5;
+  int32 attempts = 6;
+  optional string last_error = 7;
+  google.protobuf.Timestamp requested_at = 8;
+  google.protobuf.Timestamp completed_at = 9;
+  optional string requested_by = 10;
+}
+
+message DeployEventEnvelope {
+  string id = 1;
+  string type = 2;
+  string source = 3;
+  google.protobuf.Timestamp time = 4;
+  string dataschema = 5;
+  int32 wefteventversion = 6;
+  string workspace_id = 7;
+  optional string project_id = 8;
+  string release_namespace = 9;
+  string release_name = 10;
+  string release_digest = 11;
+  string cluster = 12;
+  google.protobuf.Struct data = 13;
+}
+
+message IngestDeployEventsResponse {
+  string cursor = 1;
+  int64 accepted = 2;
+  int64 duplicates = 3;
+  int64 skipped = 4;
+  int64 rejected = 5;
+}
+
+message PutWorkspaceTelemetrySettingsRequest {
+  string workspace = 1;
+  bool store_bodies = 2;
+  int32 retention_days = 3; // 0 (default 7), 7, 14, or 30
+}
+
+message PutWorkspaceTelemetrySettingsResponse {
+  bool store_bodies = 1;
+  int32 retention_days = 2;
 }

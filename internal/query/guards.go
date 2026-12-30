@@ -19,6 +19,21 @@ const (
 // the detail, never the type.
 const ErrBudget = "https://weftplane.io/problems/telemetry-query-budget-exceeded"
 
+// traceIDShape accepts the OTLP 16-byte trace id (32 hex chars) and the
+// legacy uuid shape used by pre-OTLP rows and existing callers.
+func traceIDShape(s string) bool {
+	if len(s) == 32 {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	return uuidShape(s)
+}
+
 // ConcurrencyLimiter caps in-flight queries per workspace, per pod.
 type ConcurrencyLimiter struct {
 	mu  sync.Mutex

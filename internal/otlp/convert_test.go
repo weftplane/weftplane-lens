@@ -214,7 +214,7 @@ func TestConvertScrubbed(t *testing.T) {
 	if strings.Contains(attrs, secret) {
 		t.Fatal("credential survived in attributes")
 	}
-	if !strings.Contains(attrs, "[REDACTED]") {
+	if !strings.Contains(attrs, "[REDACTED:credential_") {
 		t.Fatal("scrub sentinel missing")
 	}
 	if !strings.Contains(attrs, `"weftplane.cluster":"t2"`) {
@@ -224,7 +224,7 @@ func TestConvertScrubbed(t *testing.T) {
 	if strings.Contains(res, secret) {
 		t.Fatalf("credential survived in resource attributes: %s", res)
 	}
-	if !strings.Contains(res, "[REDACTED]") {
+	if !strings.Contains(res, "[REDACTED:credential_") {
 		t.Fatal("resource-attribute scrub sentinel missing")
 	}
 	if !strings.Contains(res, `"service.name":"agent"`) {

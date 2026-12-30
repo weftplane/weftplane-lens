@@ -25,9 +25,11 @@ import (
 )
 
 type fakeSpanStore struct {
-	rows     []store.SpanRow
-	err      error
-	inserted int // forced return; -1 = report len(rows)
+	rows      []store.SpanRow
+	usageRows []store.UsageRow
+	bodyRows  []store.SpanBodyRow
+	err       error
+	inserted  int // forced return; -1 = report len(rows)
 }
 
 func (f *fakeSpanStore) InsertSpans(_ context.Context, rows []store.SpanRow) (int, error) {
@@ -39,6 +41,22 @@ func (f *fakeSpanStore) InsertSpans(_ context.Context, rows []store.SpanRow) (in
 		return len(rows), nil
 	}
 	return f.inserted, nil
+}
+
+func (f *fakeSpanStore) InsertUsageRecords(_ context.Context, rows []store.UsageRow) (int, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.usageRows = append(f.usageRows, rows...)
+	return len(rows), nil
+}
+
+func (f *fakeSpanStore) InsertSpanBodies(_ context.Context, rows []store.SpanBodyRow) (int, error) {
+	if f.err != nil {
+		return 0, f.err
+	}
+	f.bodyRows = append(f.bodyRows, rows...)
+	return len(rows), nil
 }
 
 func testService(t *testing.T, st *fakeSpanStore) *Service {

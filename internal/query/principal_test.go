@@ -39,6 +39,26 @@ func TestScopeParseFailsClosedAtLoad(t *testing.T) {
 	}
 }
 
+func TestTelemetryAdminScopeIsCapabilityNotContainment(t *testing.T) {
+	adminOnly := mustPrincipal(t, "telemetry.admin")
+	if !adminOnly.TelemetryAdmin || adminOnly.Platform {
+		t.Fatalf("telemetry.admin parse: %+v", adminOnly)
+	}
+	if _, err := adminOnly.Authorize(ws1, nil); !errors.Is(err, ErrScopeDenied) {
+		t.Fatalf("telemetry.admin alone must not grant workspace containment: %v", err)
+	}
+	scoped := mustPrincipal(t, "workspace:"+ws1, "telemetry.admin")
+	if !scoped.TelemetryAdmin {
+		t.Fatalf("telemetry.admin flag lost: %+v", scoped)
+	}
+	if _, err := scoped.Authorize(ws1, nil); err != nil {
+		t.Fatalf("workspace+telemetry.admin must pass containment: %v", err)
+	}
+	if _, err := scoped.Authorize(ws2, nil); !errors.Is(err, ErrScopeDenied) {
+		t.Fatalf("workspace+telemetry.admin must not cross workspaces: %v", err)
+	}
+}
+
 // TestContainmentMatrix is the §7.3 authorization matrix.
 func TestContainmentMatrix(t *testing.T) {
 	cases := []struct {

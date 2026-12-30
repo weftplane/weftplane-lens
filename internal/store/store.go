@@ -6,12 +6,16 @@ package store
 import (
 	"context"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"sort"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// ErrNotFound reports a missing row on scoped lookups.
+var ErrNotFound = errors.New("store: not found")
 
 //go:embed schema/*.sql
 var schemaFS embed.FS

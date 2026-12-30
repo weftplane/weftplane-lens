@@ -18,6 +18,10 @@ spec:
       # no informers (§3.1).
       automountServiceAccountToken: false
       serviceAccountName: {{ include "weftplane-lens.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -28,10 +32,6 @@ spec:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- with .Values.imagePullSecrets }}
-          imagePullSecrets:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
           env:
             {{- if .Values.database.url }}
             - name: LENS_DATABASE_URL
@@ -78,6 +78,39 @@ spec:
               value: {{ printf ":%d" (int .Values.queryPort) | quote }}
             - name: LENS_OPS_ADDR
               value: {{ printf ":%d" (int .Values.opsPort) | quote }}
+            - name: LENS_QUOTA_CLUSTER_SPANS_PER_SEC
+              value: {{ include "weftplane-lens.scalar" .Values.quota.clusterSpansPerSec | quote }}
+            - name: LENS_QUOTA_CLUSTER_BYTES_PER_SEC
+              value: {{ include "weftplane-lens.scalar" .Values.quota.clusterBytesPerSec | quote }}
+            - name: LENS_QUOTA_WORKSPACE_SPANS_PER_SEC
+              value: {{ include "weftplane-lens.scalar" .Values.quota.workspaceSpansPerSec | quote }}
+            - name: LENS_QUOTA_BURST_MULTIPLIER
+              value: {{ include "weftplane-lens.scalar" .Values.quota.burstMultiplier | quote }}
+            - name: LENS_RETENTION_INTERVAL
+              value: {{ .Values.retention.interval | quote }}
+            - name: LENS_RETENTION_SPANS_DAYS
+              value: {{ .Values.retention.spansDays | quote }}
+            - name: LENS_RETENTION_USAGE_MONTHS
+              value: {{ .Values.retention.usageMonths | quote }}
+            - name: LENS_RETENTION_DEPLOY_EVENTS_DAYS
+              value: {{ .Values.retention.deployEventsDays | quote }}
+            - name: LENS_RETENTION_PURGE_LEDGER_MONTHS
+              value: {{ .Values.retention.purgeLedgerMonths | quote }}
+            - name: LENS_CANARY_INTERVAL
+              value: {{ .Values.canary.interval | quote }}
+            {{- if and .Values.workspaceSettings .Values.workspaceSettingsSecret }}
+            {{- fail "workspaceSettings and workspaceSettingsSecret are mutually exclusive" }}
+            {{- end }}
+            {{- if .Values.workspaceSettingsSecret }}
+            - name: LENS_WORKSPACE_SETTINGS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.workspaceSettingsSecret }}
+                  key: {{ .Values.workspaceSettingsSecretKey }}
+            {{- else if .Values.workspaceSettings }}
+            - name: LENS_WORKSPACE_SETTINGS
+              value: {{ include "weftplane-lens.json" .Values.workspaceSettings | quote }}
+            {{- end }}
           ports:
             - name: ingest
               containerPort: {{ .Values.ingestPort }}

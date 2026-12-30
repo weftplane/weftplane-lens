@@ -1,17 +1,18 @@
 // lens is the Weftplane telemetry plane: usage-v1 + OTLP ingest, the C9
-// query API, and the ops listener (design-lens §3.1). The ingest surface
-// and ops are served; the query listener lands with its batch.
+// query API, and the ops listener (design-lens §3.1).
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 	"github.com/weftplane/weftplane-lens/internal/ingest"
 	"github.com/weftplane/weftplane-lens/internal/otlp"
 	"github.com/weftplane/weftplane-lens/internal/query"
+	"github.com/weftplane/weftplane-lens/internal/quota"
+	"github.com/weftplane/weftplane-lens/internal/redact"
+	"github.com/weftplane/weftplane-lens/internal/settings"
 	"github.com/weftplane/weftplane-lens/internal/store"
 )
 
@@ -32,6 +36,18 @@ func env(key, def string) string {
 		return v
 	}
 	return def
+}
+
+func durationEnv(key string, def time.Duration) (time.Duration, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def, nil
+	}
+	v, err := time.ParseDuration(raw)
+	if err != nil || v <= 0 {
+		return 0, fmt.Errorf("%s: must be a positive duration", key)
+	}
+	return v, nil
 }
 
 func main() {
@@ -83,6 +99,32 @@ func main() {
 		os.Exit(1)
 	}
 
+	quotaCfg, err := quota.ConfigFromEnv(os.Getenv)
+	if err != nil {
+		logger.Error("ingest quota config invalid", "err", err)
+		os.Exit(1)
+	}
+	retentionCfg, err := store.RetentionConfigFromEnv(os.Getenv)
+	if err != nil {
+		logger.Error("retention config invalid", "err", err)
+		os.Exit(1)
+	}
+	retentionInterval, err := durationEnv("LENS_RETENTION_INTERVAL", time.Hour)
+	if err != nil {
+		logger.Error("retention interval invalid", "err", err)
+		os.Exit(1)
+	}
+	canaryInterval, err := durationEnv("LENS_CANARY_INTERVAL", 24*time.Hour)
+	if err != nil {
+		logger.Error("canary interval invalid", "err", err)
+		os.Exit(1)
+	}
+	settingsCache := settings.NewCache(settings.DefaultTTL)
+	if err := settingsCache.LoadJSON(os.Getenv("LENS_WORKSPACE_SETTINGS"), time.Now()); err != nil {
+		logger.Error("LENS_WORKSPACE_SETTINGS invalid", "err", err)
+		os.Exit(1)
+	}
+
 	st, err := store.New(ctx, dsn)
 	if err != nil {
 		logger.Error("store open failed", "err", err)
@@ -96,19 +138,36 @@ func main() {
 
 	var queryHandler http.Handler
 	var queryAddr string
+	var codec *query.CursorCodec
 	if queryTokens != nil {
 		cursorKey := os.Getenv("LENS_CURSOR_KEY")
 		if err := query.ValidateCursorKey(cursorKey); err != nil {
 			logger.Error("LENS_CURSOR_KEY invalid", "err", err)
 			os.Exit(1)
 		}
-		queryHandler = query.Mount(query.New(st, query.NewCursorCodec(cursorKey)), queryTokens)
+		codec = query.NewCursorCodec(cursorKey)
+	}
+	// Purge resume/drain runs even when the 9443 listener is disabled; the
+	// cursor codec is only required to mount the query handler.
+	qsvc := query.New(st, codec)
+	qsvc.SetSettingsCache(settingsCache)
+	qsvc.SetLogger(logger)
+	if err := qsvc.ResumePurges(ctx); err != nil {
+		logger.Error("purge resume failed", "err", err)
+	}
+	if queryTokens != nil {
+		queryHandler = query.Mount(qsvc, queryTokens)
 		queryAddr = env("LENS_QUERY_ADDR", ":9443")
 	}
 
+	limiter := quota.New(quotaCfg, nil)
+	ingestHandler := ingest.New(st, trimmed, logger)
+	ingestHandler.SetLimiter(limiter)
 	ingestMux := http.NewServeMux()
-	ingest.New(st, trimmed, logger).Mount(ingestMux)
+	ingestHandler.Mount(ingestMux)
 	svc := otlp.New(st, bindings, logger)
+	svc.SetLimiter(limiter)
+	svc.SetSettings(settingsCache)
 	svc.MountHTTP(ingestMux)
 	ingestAddr := env("LENS_INGEST_ADDR", ":4318")
 
@@ -159,6 +218,54 @@ func main() {
 	}
 	logger.Info("lens up", logArgs...)
 
+	var bg sync.WaitGroup
+	bg.Add(2)
+	go func() {
+		defer bg.Done()
+		runCanary := func() {
+			if err := redact.RunCanary(); err != nil {
+				logger.Error("redaction canary failed", "err", err)
+				return
+			}
+			logger.Info("redaction canary passed")
+		}
+		runCanary()
+		ticker := time.NewTicker(canaryInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runCanary()
+			}
+		}
+	}()
+	go func() {
+		defer bg.Done()
+		runRetention := func() {
+			rctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+			defer cancel()
+			deleted, err := st.RunRetention(rctx, time.Now().UTC(), retentionCfg)
+			if err != nil {
+				logger.Error("retention run failed", "err", err)
+				return
+			}
+			logger.Info("retention run complete", "deleted", deleted)
+		}
+		runRetention()
+		ticker := time.NewTicker(retentionInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runRetention()
+			}
+		}
+	}()
+
 	select {
 	case <-ctx.Done():
 	case err := <-errCh:
@@ -173,4 +280,8 @@ func main() {
 		_ = srv.Shutdown(shutdownCtx)
 	}
 	grpcSrv.GracefulStop()
+	if err := qsvc.Shutdown(shutdownCtx); err != nil {
+		logger.Error("purge shutdown", "err", err)
+	}
+	bg.Wait()
 }

@@ -32,6 +32,7 @@ func (a *authInterceptor) inject(ctx context.Context, header valueCarrier) conte
 		return ctx
 	}
 	p.Class = t.Class
+	p.ID = t.PrincipalID
 	return context.WithValue(ctx, principalKey{}, &p)
 }
 

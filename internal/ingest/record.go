@@ -155,6 +155,11 @@ func parseElement(el json.RawMessage) (*store.UsageRow, string, error) {
 	if err != nil {
 		return nil, "malformed_record", nil
 	}
+	if redact.ContainsCredentialJSON(canonical) {
+		metrics.RedactionLeakSuspected.Inc()
+		metrics.UsageRejected.WithLabelValues("redaction_leak_suspected").Inc()
+		return nil, "redaction_leak_suspected", nil
+	}
 	var rec rawRecord
 	if err := json.Unmarshal(canonical, &rec); err != nil {
 		return nil, "invalid_field_types", nil

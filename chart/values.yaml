@@ -2,6 +2,7 @@
 # 4317 OTLP/gRPC, 9443 C9 query API (ConnectRPC), 8081 ops
 # (/healthz /readyz /metrics). Lens needs no Kubernetes API access.
 replicaCount: 1
+fullnameOverride: ""
 
 image:
   repository: ghcr.io/weftplane/weftplane-lens
@@ -68,6 +69,64 @@ database:
   url: ""
   urlSecret: ""
   urlSecretKey: dsn
+
+# Per-pod ingest quota gate (§7.5). Token buckets reset on pod restart;
+# limits are per replica (x-replicas math is documented). A zero rate
+# disables that dimension; burst is rate x burstMultiplier.
+quota:
+  clusterSpansPerSec: 2000
+  clusterBytesPerSec: 8388608
+  workspaceSpansPerSec: 5000
+  burstMultiplier: 2
+
+# Store retention job (§4.3) and metrics-canary interval. A zero day or
+# month value disables that table's retention pass; body TTL always uses
+# the per-row retention_days tier.
+retention:
+  interval: 1h
+  spansDays: 30
+  usageMonths: 13
+  deployEventsDays: 90
+  purgeLedgerMonths: 25
+
+canary:
+  interval: 24h
+
+# Workspace telemetry settings snapshot (LENS_WORKSPACE_SETTINGS JSON:
+# {"<workspace-uuid>": {"store_bodies": true, "retention_days": 14}}).
+# Inline value or an external Secret (workspaceSettingsSecret +
+# workspaceSettingsSecretKey); mutually exclusive. Entries seeded here are
+# static configuration and do not expire; entries pushed by Core via the
+# internal PutWorkspaceTelemetrySettings RPC are dynamic snapshots that go
+# stale after 60 s and fail closed (bodies off, 7-day tier) unless refreshed.
+# A pushed snapshot overrides an env-seeded workspace entry.
+workspaceSettings: ""
+workspaceSettingsSecret: ""
+workspaceSettingsSecretKey: settings
+
+# Default-deny NetworkPolicy: denies all ingress/egress except the configured
+# Lens listeners, cluster DNS, and the Postgres port. Ingest (4318/4317) uses
+# ingress.from; ops (8081) uses ingress.opsFrom; an empty list permits any
+# source on that rule's ports only. Query (9443) is restricted by default to
+# same-namespace pods (querySameNamespace) plus any ingress.queryFrom peers;
+# set querySameNamespace=false and leave queryFrom empty to deny 9443 entirely.
+# Set egress.database.cidr when the database is outside the pod CIDR.
+networkPolicy:
+  enabled: true
+  ingress:
+    from: []
+    querySameNamespace: true
+    queryFrom: []
+    opsFrom: []
+  egress:
+    dns:
+      enabled: true
+      namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+    database:
+      port: 5432
+      cidr: ""
 
 resources:
   requests:

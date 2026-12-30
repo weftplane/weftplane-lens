@@ -2,7 +2,7 @@ apiVersion: v2
 name: weftplane-lens
 description: Weftplane Lens — the telemetry plane
 type: application
-version: 1.0.1
-appVersion: "1.0.1"
+version: 1.0.2
+appVersion: "1.0.2"
 home: https://github.com/weftplane/weftplane-lens
 license: Apache-2.0

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,16 +20,34 @@ import (
 
 // fakeStore records the last query and returns canned rows.
 type fakeStore struct {
-	spans    []store.SpanRow
-	usage    []store.UsageHit
-	groups   []store.UsageGroupHit
-	costs    []store.CostHit
-	recon    []store.ReconHit
-	rates    []store.ErrorRateHit
-	err      error
-	lastQ    *store.TraceQuery
-	lastUQ   *store.UsageQuery
-	lastProj []string
+	mu             sync.Mutex
+	spans          []store.SpanRow
+	bodies         []store.SpanBodyRow
+	usage          []store.UsageHit
+	groups         []store.UsageGroupHit
+	costs          []store.CostHit
+	recon          []store.ReconHit
+	rates          []store.ErrorRateHit
+	events         []store.DeployEventRow
+	insertedEvents []store.DeployEventRow
+	eventCursor    string
+	priceEntries   []store.PriceEntry
+	priceEntry     store.PriceEntry
+	priceErr       error
+	lastPriceIn    *store.PriceInput
+	lastPriceQ     *store.PriceQuery
+	purges         map[string]*store.PurgeLedgerRow
+	lastPurgeRow   *store.PurgeLedgerRow
+	purgeExecErr   error
+	purgeExecuted  chan string
+	purgeStarted   chan string
+	purgeRelease   chan struct{}
+	resumable      []string
+	err            error
+	lastQ          *store.TraceQuery
+	lastUQ         *store.UsageQuery
+	lastEventQ     *store.DeployEventQuery
+	lastProj       []string
 }
 
 func (f *fakeStore) QueryTraces(_ context.Context, q store.TraceQuery) ([]store.SpanRow, error) {
@@ -43,6 +62,160 @@ func (f *fakeStore) QueryTraces(_ context.Context, q store.TraceQuery) ([]store.
 func (f *fakeStore) GetTrace(_ context.Context, _ string, _ string, projects []string, _ int) ([]store.SpanRow, error) {
 	f.lastProj = projects
 	return f.spans, nil
+}
+
+func (f *fakeStore) QueryTraceBodies(_ context.Context, _ string, _ string, projects []string) ([]store.SpanBodyRow, error) {
+	f.lastProj = projects
+	return f.bodies, f.err
+}
+
+func (f *fakeStore) QueryDeployEvents(_ context.Context, q store.DeployEventQuery) ([]store.DeployEventRow, error) {
+	f.lastEventQ = &q
+	f.lastProj = q.Projects
+	return f.events, f.err
+}
+
+func (f *fakeStore) InsertDeployEvent(_ context.Context, row store.DeployEventRow) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return 0, f.err
+	}
+	for _, e := range f.insertedEvents {
+		if e.EventID == row.EventID {
+			return 0, nil
+		}
+	}
+	f.insertedEvents = append(f.insertedEvents, row)
+	return 1, nil
+}
+
+func (f *fakeStore) GetEventCursor(_ context.Context, _ string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.eventCursor, f.err
+}
+
+func (f *fakeStore) SetEventCursor(_ context.Context, _ string, eventID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	f.eventCursor = eventID
+	return nil
+}
+
+func (f *fakeStore) PutPriceEntry(_ context.Context, in store.PriceInput) (store.PriceEntry, error) {
+	f.lastPriceIn = &in
+	if f.priceErr != nil {
+		return store.PriceEntry{}, f.priceErr
+	}
+	if f.priceEntry.Provider != "" {
+		return f.priceEntry, nil
+	}
+	return store.PriceEntry{
+		ID: 1, Provider: in.Provider, Model: in.Model, Unit: in.Unit,
+		MicrosPerUnit: in.MicrosPerUnit, Currency: in.Currency,
+		ValidFrom: in.ValidFrom, ValidTo: in.ValidTo, CreatedAt: time.Unix(1700000000, 0),
+	}, nil
+}
+
+func (f *fakeStore) ListPriceEntries(_ context.Context, q store.PriceQuery) ([]store.PriceEntry, error) {
+	f.lastPriceQ = &q
+	if f.priceErr != nil {
+		return nil, f.priceErr
+	}
+	return f.priceEntries, nil
+}
+
+func (f *fakeStore) CreatePurge(_ context.Context, row store.PurgeLedgerRow) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return f.err
+	}
+	if f.purges == nil {
+		f.purges = map[string]*store.PurgeLedgerRow{}
+	}
+	cp := row
+	if cp.Status == "" {
+		cp.Status = "pending"
+	}
+	if len(cp.RowsDeleted) == 0 {
+		cp.RowsDeleted = []byte("{}")
+	}
+	f.purges[row.PurgeID] = &cp
+	f.lastPurgeRow = &cp
+	return nil
+}
+
+func (f *fakeStore) GetPurge(_ context.Context, workspace, purgeID string) (*store.PurgeLedgerRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	row, ok := f.purges[purgeID]
+	if !ok || row.WorkspaceID != workspace {
+		return nil, store.ErrNotFound
+	}
+	cp := *row
+	return &cp, nil
+}
+
+func (f *fakeStore) ExecutePurge(ctx context.Context, purgeID string) error {
+	if f.purgeStarted != nil {
+		select {
+		case f.purgeStarted <- purgeID:
+		default:
+		}
+	}
+	if f.purgeRelease != nil {
+		select {
+		case <-f.purgeRelease:
+		case <-ctx.Done():
+			f.mu.Lock()
+			if row, ok := f.purges[purgeID]; ok {
+				row.Status = "pending"
+				row.Attempts++
+				msg := ctx.Err().Error()
+				row.LastError = &msg
+				row.CompletedAt = nil
+			}
+			f.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+	f.mu.Lock()
+	if f.purgeExecErr != nil {
+		err := f.purgeExecErr
+		f.mu.Unlock()
+		return err
+	}
+	if row, ok := f.purges[purgeID]; ok {
+		row.Status = "completed"
+		row.Attempts++
+		now := time.Now().UTC()
+		row.CompletedAt = &now
+	}
+	f.mu.Unlock()
+	if f.purgeExecuted != nil {
+		select {
+		case f.purgeExecuted <- purgeID:
+		default:
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) ListResumablePurges(_ context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]string(nil), f.resumable...), nil
 }
 
 func (f *fakeStore) QueryTokenUsage(_ context.Context, q store.UsageQuery) ([]store.UsageHit, error) {
@@ -110,7 +283,11 @@ func (a authClientInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFu
 }
 
 func (a authClientInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
-	return next
+	return func(ctx context.Context, spec connect.Spec) connect.StreamingClientConn {
+		conn := next(ctx, spec)
+		conn.RequestHeader().Set("Authorization", "Bearer "+string(a))
+		return conn
+	}
 }
 
 func (a authClientInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {

@@ -4,16 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/weftplane/weftplane-lens/internal/events"
 	lensv1 "github.com/weftplane/weftplane-lens/internal/query/lensv1"
+	"github.com/weftplane/weftplane-lens/internal/settings"
 	"github.com/weftplane/weftplane-lens/internal/store"
 )
 
@@ -22,11 +26,22 @@ import (
 type Store interface {
 	QueryTraces(context.Context, store.TraceQuery) ([]store.SpanRow, error)
 	GetTrace(context.Context, string, string, []string, int) ([]store.SpanRow, error)
+	QueryTraceBodies(context.Context, string, string, []string) ([]store.SpanBodyRow, error)
 	QueryTokenUsage(context.Context, store.UsageQuery) ([]store.UsageHit, error)
 	QueryTokenUsageGroups(context.Context, store.UsageQuery) ([]store.UsageGroupHit, error)
 	QueryCostRollup(context.Context, store.UsageQuery) ([]store.CostHit, error)
 	QueryReconciliation(context.Context, store.UsageQuery) ([]store.ReconHit, error)
 	QueryErrorRate(context.Context, store.ErrorRateQuery) ([]store.ErrorRateHit, error)
+	QueryDeployEvents(context.Context, store.DeployEventQuery) ([]store.DeployEventRow, error)
+	InsertDeployEvent(context.Context, store.DeployEventRow) (int, error)
+	GetEventCursor(context.Context, string) (string, error)
+	SetEventCursor(context.Context, string, string) error
+	PutPriceEntry(context.Context, store.PriceInput) (store.PriceEntry, error)
+	ListPriceEntries(context.Context, store.PriceQuery) ([]store.PriceEntry, error)
+	CreatePurge(context.Context, store.PurgeLedgerRow) error
+	GetPurge(context.Context, string, string) (*store.PurgeLedgerRow, error)
+	ExecutePurge(context.Context, string) error
+	ListResumablePurges(context.Context) ([]string, error)
 }
 
 // Fixed refusal strings (§5.4 problem types + the value-free auth
@@ -35,28 +50,116 @@ type Store interface {
 const (
 	errUnauthorized   = "lens: unauthorized"
 	errInternalOnly   = "lens: internal class required for QueryErrorRate"
+	errInternalEvents = "lens: internal class required for event ingest"
+	errInternalSettng = "lens: internal class required for telemetry settings"
 	errNotFound       = "lens: trace not found"
+	errPurgeNotFound  = "lens: purge not found"
 	errStoreDown      = "lens: store unavailable"
 	errWorkspaceUUID  = "lens: workspace must be a uuid"
-	errTraceUUID      = "lens: trace_id must be a uuid"
+	errTraceID        = "lens: trace_id must be 32-hex or a uuid"
 	errProjectUUID    = "lens: project_id must be a uuid"
+	errPurgeUUID      = "lens: purge_id must be a uuid"
 	errNoGroupDims    = "lens: groupBy has no known dimensions"
+	errPriceInvalid   = "lens: invalid price entry"
+	errPriceConflict  = "lens: price entry conflicts with an existing effective range"
+	errPurgeDigest    = "lens: release_digest must be a sha256 digest"
+	errPurgeTrace     = "lens: trace_ids must be 32-hex trace ids (max 1000)"
+	errPurgeWindow    = "lens: purge time range must have end after start"
+	errPurgeScope     = "lens: purge scope is not permitted for this principal"
+	errSettingsDown   = "lens: workspace settings cache unavailable"
+	errSettingsTier   = "lens: retention_days must be 0, 7, 14, or 30"
 	errScopeDeniedStr = "https://weftplane.io/problems/telemetry-scope-denied"
 )
 
-// timeNow is a test hook (cursor expiry).
+// timeNow is a test hook (cursor expiry, UUIDv7 minting).
 var timeNow = time.Now
 
 // Service implements the LensQuery handler set.
 type Service struct {
-	store   Store
-	codec   *CursorCodec
-	limiter *ConcurrencyLimiter
+	store     Store
+	codec     *CursorCodec
+	limiter   *ConcurrencyLimiter
+	events    *events.Processor
+	settings  *settings.Cache
+	logger    *slog.Logger
+	jobCtx    context.Context
+	jobCancel context.CancelFunc
+	jobMu     sync.Mutex
+	jobs      sync.WaitGroup
+	jobClosed bool
 }
 
 func New(st Store, codec *CursorCodec) *Service {
-	return &Service{store: st, codec: codec, limiter: NewConcurrencyLimiter(MaxConcurrent)}
+	jobCtx, jobCancel := context.WithCancel(context.Background())
+	return &Service{
+		store:     st,
+		codec:     codec,
+		limiter:   NewConcurrencyLimiter(MaxConcurrent),
+		events:    events.NewProcessor(st),
+		jobCtx:    jobCtx,
+		jobCancel: jobCancel,
+	}
 }
+
+// ResumePurges re-enqueues pending and crash-interrupted purge ledger rows.
+func (s *Service) ResumePurges(ctx context.Context) error {
+	ids, err := s.store.ListResumablePurges(ctx)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		s.startPurge(id)
+	}
+	return nil
+}
+
+// Shutdown waits for in-flight purge jobs, cancelling them if ctx expires.
+func (s *Service) Shutdown(ctx context.Context) error {
+	s.jobMu.Lock()
+	s.jobClosed = true
+	s.jobMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		s.jobs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		s.jobCancel()
+		return nil
+	case <-ctx.Done():
+		s.jobCancel()
+		<-done
+		return ctx.Err()
+	}
+}
+
+func (s *Service) startPurge(purgeID string) {
+	s.jobMu.Lock()
+	if s.jobClosed {
+		s.jobMu.Unlock()
+		return
+	}
+	s.jobs.Add(1)
+	s.jobMu.Unlock()
+	go func() {
+		defer s.jobs.Done()
+		jobCtx, cancel := context.WithTimeout(s.jobCtx, purgeTimeout)
+		defer cancel()
+		if err := s.store.ExecutePurge(jobCtx, purgeID); err != nil &&
+			!errors.Is(err, store.ErrPurgeInProgress) &&
+			!errors.Is(err, context.Canceled) && s.logger != nil {
+			s.logger.Error("purge failed", "purge_id", purgeID, "error", err)
+		}
+	}()
+}
+
+// SetSettingsCache wires the 60s-fresh workspace settings snapshot used by
+// body opt-in and the internal settings push RPC.
+func (s *Service) SetSettingsCache(c *settings.Cache) { s.settings = c }
+
+// SetLogger wires a logger for async job failures.
+func (s *Service) SetLogger(l *slog.Logger) { s.logger = l }
 
 type principalKey struct{}
 
@@ -214,8 +317,8 @@ func (s *Service) GetTrace(ctx context.Context, req *connect.Request[lensv1.GetT
 	r := req.Msg
 	var resp *connect.Response[lensv1.GetTraceResponse]
 	if cerr := s.guarded(ctx, r.GetWorkspace(), nil, func(ctx context.Context, projects []string) *connect.Error {
-		if !uuidShape(r.GetTraceId()) {
-			return connect.NewError(connect.CodeInvalidArgument, errors.New(errTraceUUID))
+		if !traceIDShape(r.GetTraceId()) {
+			return connect.NewError(connect.CodeInvalidArgument, errors.New(errTraceID))
 		}
 		rows, err := s.store.GetTrace(ctx, r.GetWorkspace(), r.GetTraceId(), projects, MaxRowsPerQuery)
 		if err != nil {
@@ -223,6 +326,10 @@ func (s *Service) GetTrace(ctx context.Context, req *connect.Request[lensv1.GetT
 		}
 		if len(rows) == 0 {
 			return connect.NewError(connect.CodeNotFound, errors.New(errNotFound))
+		}
+		bodyRows, err := s.store.QueryTraceBodies(ctx, r.GetWorkspace(), r.GetTraceId(), projects)
+		if err != nil {
+			return storeError(err)
 		}
 		spans := make([]*lensv1.Span, 0, len(rows))
 		for i := range rows {
@@ -232,7 +339,21 @@ func (s *Service) GetTrace(ctx context.Context, req *connect.Request[lensv1.GetT
 			}
 			spans = append(spans, sp)
 		}
-		resp = connect.NewResponse(&lensv1.GetTraceResponse{Spans: spans})
+		bodies := make([]*lensv1.SpanBody, 0, len(bodyRows))
+		for i := range bodyRows {
+			b := &bodyRows[i]
+			bodies = append(bodies, &lensv1.SpanBody{
+				TraceId:          b.TraceID,
+				SpanId:           b.SpanID,
+				Kind:             b.Kind,
+				Body:             b.BodyRedacted,
+				RedactionRuleset: b.RedactionRuleset,
+				CharCount:        int64(b.CharCount),
+				Truncated:        b.Truncated,
+				Ts:               timestamppb.New(b.Ts),
+			})
+		}
+		resp = connect.NewResponse(&lensv1.GetTraceResponse{Spans: spans, Bodies: bodies})
 		return nil
 	}); cerr != nil {
 		return nil, cerr
@@ -288,6 +409,7 @@ func (s *Service) QueryTokenUsage(ctx context.Context, req *connect.Request[lens
 					TokensIn:      g.TokensIn,
 					TokensOut:     g.TokensOut,
 					Records:       g.Records,
+					Requests:      g.Requests,
 				})
 			}
 		}
@@ -673,6 +795,8 @@ func usageToProto(h *store.UsageHit) *lensv1.TokenUsageRecord {
 		CostMicros:       h.CostMicros,
 		CostCurrency:     h.CostCurrency,
 		SourceKind:       h.SourceKind,
+		Aggregate:        h.Aggregate,
+		Requests:         h.Requests,
 	}
 }
 

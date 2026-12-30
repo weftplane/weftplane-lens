@@ -253,10 +253,10 @@ func TestUsageFreeTextScrubbed(t *testing.T) {
 	if len(fs.rows) != 1 {
 		t.Fatalf("rows %d", len(fs.rows))
 	}
-	if fs.rows[0].RequestID != "call anthropic with [REDACTED]" {
+	if fs.rows[0].RequestID != "call anthropic with [REDACTED:credential_provider_key]" {
 		t.Fatalf("request_id not scrubbed: %q", fs.rows[0].RequestID)
 	}
-	if !strings.Contains(string(fs.rows[0].Raw), "[REDACTED]") {
+	if !strings.Contains(string(fs.rows[0].Raw), "[REDACTED:credential_provider_key]") {
 		t.Fatal("raw copy not scrubbed")
 	}
 	if strings.Contains(string(fs.rows[0].Raw), "sk-ant-verysecretkey123") {
@@ -322,7 +322,7 @@ func TestUsageAttemptsScrubbed(t *testing.T) {
 		if strings.Contains(loc, secret) {
 			t.Fatalf("credential survived: %s", loc)
 		}
-		if !strings.Contains(loc, "[REDACTED]") {
+		if !strings.Contains(loc, "[REDACTED:credential_") {
 			t.Fatalf("scrub sentinel missing: %s", loc)
 		}
 	}
@@ -353,7 +353,7 @@ func TestUsageCallerStringsScrubbed(t *testing.T) {
 	if strings.Contains(raw, secret) {
 		t.Fatal("credential survived in raw")
 	}
-	if !strings.Contains(raw, "[REDACTED]") {
+	if !strings.Contains(raw, "[REDACTED:credential_") {
 		t.Fatal("scrub sentinel missing in raw")
 	}
 	if !strings.Contains(raw, `"ai-agents"`) || !strings.Contains(raw, "sha256:7f3a") {

@@ -12,11 +12,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 
 	"github.com/weftplane/weftplane-lens/internal/metrics"
+	"github.com/weftplane/weftplane-lens/internal/quota"
 	"github.com/weftplane/weftplane-lens/internal/store"
 )
 
@@ -31,15 +34,31 @@ type UsageStore interface {
 
 // Handler serves the ingest surface.
 type Handler struct {
-	store  UsageStore
-	tokens []string
-	logger *slog.Logger
+	store   UsageStore
+	tokens  []string
+	logger  *slog.Logger
+	limiter *quota.Limiter
 }
 
 // New builds the ingest handler. Tokens must be non-empty: with no token
 // configured the endpoint fails closed (deny by default).
 func New(st UsageStore, tokens []string, logger *slog.Logger) *Handler {
 	return &Handler{store: st, tokens: tokens, logger: logger}
+}
+
+// SetLimiter enables the per-pod ingest quota gate. Nil leaves quotas
+// disabled (unit tests, benches).
+func (h *Handler) SetLimiter(l *quota.Limiter) { h.limiter = l }
+
+// WriteQuotaExceeded emits the shared 429 problem+json quota response and
+// counts the rejection; exported for the OTLP HTTP transport.
+func WriteQuotaExceeded(w http.ResponseWriter, d quota.Decision) {
+	metrics.QuotaRejected.WithLabelValues(d.Scope).Inc()
+	secs := quota.RetryAfterSeconds(d.RetryAfter)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	WriteProblem(w, http.StatusTooManyRequests, "telemetry-quota-exceeded",
+		"Ingest quota exceeded",
+		fmt.Sprintf("%s quota exceeded; retry after %d seconds", d.Scope, secs))
 }
 
 // Mount registers the ingest routes.
@@ -88,6 +107,21 @@ func (h *Handler) handleUsage(w http.ResponseWriter, r *http.Request) {
 	// durably persisted. Duplicates (canonical-hash conflicts) count as
 	// persisted — they are already there.
 	if len(rows) > 0 {
+		if h.limiter != nil {
+			reqs := make([]quota.Request, len(rows))
+			for i := range rows {
+				reqs[i] = quota.Request{
+					Cluster:   rows[i].ReleaseCluster,
+					Workspace: rows[i].WorkspaceID,
+					Spans:     1,
+					Bytes:     int64(len(rows[i].Raw)),
+				}
+			}
+			if d := h.limiter.AllowBatch(reqs); !d.Allowed {
+				WriteQuotaExceeded(w, d)
+				return
+			}
+		}
 		inserted, err := h.store.InsertUsageRecords(r.Context(), rows)
 		if err != nil {
 			h.logger.Error("usage write-through failed", "err", err)

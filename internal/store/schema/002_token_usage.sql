@@ -57,7 +57,7 @@ span_side as (
 ),
 ranked as (
 	select *, row_number() over (
-		partition by dedup_key
+		partition by workspace_id, dedup_key
 		order by precedence desc, ingest_ts
 	) as rn
 	from (select * from usage_side union all select * from span_side) unified

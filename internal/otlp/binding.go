@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/weftplane/weftplane-lens/internal/ingest"
 )
@@ -44,10 +45,12 @@ func ParseBindings(s string) ([]Binding, error) {
 	if len(bs) == 0 {
 		return nil, ErrNoBindings
 	}
-	for i, b := range bs {
+	for i := range bs {
+		b := &bs[i]
 		if b.Token == "" || b.Cluster == "" || !uuidPattern.MatchString(b.WorkspaceID) {
 			return nil, fmt.Errorf("otlp: binding %d needs a token, a cluster, and a uuid workspace_id", i)
 		}
+		b.WorkspaceID = strings.ToLower(b.WorkspaceID)
 	}
 	return bs, nil
 }

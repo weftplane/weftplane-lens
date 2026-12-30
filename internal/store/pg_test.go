@@ -115,19 +115,41 @@ func countUsage(t *testing.T, st *Store) int {
 
 func TestPGMigrateAppliesCleanAndIdempotent(t *testing.T) {
 	st := testStore(t)
-	if err := st.Migrate(context.Background()); err != nil {
+	ctx := context.Background()
+	if err := st.Migrate(ctx); err != nil {
 		t.Fatalf("re-migrate: %v", err)
 	}
 	var tables int
-	if err := st.Pool.QueryRow(context.Background(),
+	if err := st.Pool.QueryRow(ctx,
 		`select count(*) from information_schema.tables
 		 where table_schema = 'lens'
-		   and table_name in ('usage_records','spans','price_book','deploy_events')`,
+		   and table_name in ('usage_records','spans','price_book','deploy_events',
+		       'span_bodies','ingest_credentials','purge_ledger','event_cursors')`,
 	).Scan(&tables); err != nil {
 		t.Fatalf("table check: %v", err)
 	}
-	if tables != 4 {
-		t.Fatalf("want 4 lens tables, got %d", tables)
+	if tables != 8 {
+		t.Fatalf("want 8 lens tables, got %d", tables)
+	}
+	var views int
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from information_schema.views
+		 where table_schema = 'lens' and table_name = 'token_usage'`,
+	).Scan(&views); err != nil {
+		t.Fatalf("view check: %v", err)
+	}
+	if views != 1 {
+		t.Fatalf("want lens.token_usage view, got %d", views)
+	}
+	var roles int
+	if err := st.Pool.QueryRow(ctx,
+		`select count(*) from pg_roles
+		 where rolname in ('lens_writer','lens_reader') and not rolcanlogin`,
+	).Scan(&roles); err != nil {
+		t.Fatalf("role check: %v", err)
+	}
+	if roles != 2 {
+		t.Fatalf("want NOLOGIN lens_writer/lens_reader roles, got %d", roles)
 	}
 }
 

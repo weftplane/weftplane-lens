@@ -1,0 +1,113 @@
+# Edge collector DaemonSet for T2/T3 workload clusters (design-lens §3.1):
+# receives agent OTLP on 4317/4318, redacts at the edge, batches, and
+# forwards OTLP/HTTP to lens-ingest with a persistent disk queue. Outbound
+# only; no Kubernetes API access.
+
+image:
+  repository: otel/opentelemetry-collector-contrib
+  tag: "0.115.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Destination lens-ingest. The collector appends /v1/traces for the
+# otlphttp exporter. In T2/T3 set the management-cluster ingest URL;
+# the default assumes same-cluster installation.
+lens:
+  endpoint: http://lens-ingest:4318
+  # Existing Secret carrying the per-cluster ingest token; never inline.
+  tokenSecret: lens-ingest-token
+  tokenSecretKey: token
+
+receivers:
+  otlp:
+    grpcPort: 4317
+    httpPort: 4318
+
+hostPort:
+  enabled: false
+  grpc: 4317
+  http: 4318
+
+service:
+  type: ClusterIP
+  metricsPort: 8888
+  healthPort: 13133
+
+storage:
+  # Host path for file_storage WAL/queue; DirectoryOrCreate creates it
+  # root:root 0755, so a root initContainer chowns/chmods it for the
+  # non-root collector UID. Alternatively pre-create it on every node as
+  # UID/GID 10001 mode 0750 and disable initContainer.
+  path: /var/lib/weftplane-lens-collector
+  initContainer:
+    enabled: true
+    image:
+      repository: busybox
+      tag: "1.36.1"
+      pullPolicy: IfNotPresent
+
+processors:
+  memoryLimiter:
+    checkInterval: 1s
+    limitMiB: 400
+    spikeLimitMiB: 100
+  batch:
+    timeout: 5s
+    sendBatchSize: 2048
+
+exporter:
+  timeout: 10s
+  queueSize: 5000
+  numConsumers: 4
+  retryInitialInterval: 5s
+  retryMaxInterval: 30s
+  compression: gzip
+
+# Optional extra edge attributes inserted on every span resource.
+resourceAttributes: []
+
+tolerations: []
+nodeSelector: {}
+affinity: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 200Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+# Default-deny NetworkPolicy for the DaemonSet: allows OTLP receiver
+# ingress (4317/4318), health/metrics (13133/8888), cluster DNS, and the
+# lens endpoint port derived from lens.endpoint. Empty peer lists mean any
+# source/destination on those ports only.
+networkPolicy:
+  enabled: true
+  ingress:
+    from: []
+    metricsFrom: []
+  egress:
+    dns:
+      enabled: true
+      namespace: kube-system
+      podLabels:
+        k8s-app: kube-dns
+    lens:
+      cidr: ""
+
+serviceAccount:
+  create: true
+  name: ""

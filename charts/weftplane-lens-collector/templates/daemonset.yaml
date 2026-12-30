@@ -1,0 +1,134 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "weftplane-lens-collector.fullname" . }}
+  labels:
+    {{- include "weftplane-lens-collector.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "weftplane-lens-collector.selectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "weftplane-lens-collector.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      serviceAccountName: {{ include "weftplane-lens-collector.serviceAccountName" . }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.storage.initContainer.enabled }}
+      initContainers:
+        - name: storage-init
+          image: "{{ .Values.storage.initContainer.image.repository }}:{{ .Values.storage.initContainer.image.tag }}"
+          imagePullPolicy: {{ .Values.storage.initContainer.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - chmod 0750 "/var/lib/otelcol/storage" && chown {{ .Values.securityContext.runAsUser }}:{{ .Values.securityContext.runAsGroup }} "/var/lib/otelcol/storage"
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - CHOWN
+                - FOWNER
+          volumeMounts:
+            - name: storage
+              mountPath: /var/lib/otelcol/storage
+      {{- end }}
+      containers:
+        - name: collector
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --config=/etc/otelcol-contrib/config.yaml
+          env:
+            - name: LENS_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "lens.tokenSecret is required" .Values.lens.tokenSecret }}
+                  key: {{ .Values.lens.tokenSecretKey }}
+          ports:
+            - name: otlp-grpc
+              containerPort: {{ .Values.receivers.otlp.grpcPort }}
+              protocol: TCP
+              {{- if .Values.hostPort.enabled }}
+              hostPort: {{ .Values.hostPort.grpc }}
+              {{- end }}
+            - name: otlp-http
+              containerPort: {{ .Values.receivers.otlp.httpPort }}
+              protocol: TCP
+              {{- if .Values.hostPort.enabled }}
+              hostPort: {{ .Values.hostPort.http }}
+              {{- end }}
+            - name: metrics
+              containerPort: {{ .Values.service.metricsPort }}
+              protocol: TCP
+            - name: health
+              containerPort: {{ .Values.service.healthPort }}
+              protocol: TCP
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol-contrib/config.yaml
+              subPath: config.yaml
+              readOnly: true
+            - name: storage
+              mountPath: /var/lib/otelcol/storage
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "weftplane-lens-collector.fullname" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: storage
+          hostPath:
+            path: {{ .Values.storage.path | quote }}
+            type: DirectoryOrCreate
+        - name: tmp
+          emptyDir: {}

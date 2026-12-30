@@ -57,12 +57,31 @@ const (
 	// LensQueryQueryCostRollupProcedure is the fully-qualified name of the LensQuery's QueryCostRollup
 	// RPC.
 	LensQueryQueryCostRollupProcedure = "/weftplane.lens.v1.LensQuery/QueryCostRollup"
+	// LensQueryQueryDeployEventsProcedure is the fully-qualified name of the LensQuery's
+	// QueryDeployEvents RPC.
+	LensQueryQueryDeployEventsProcedure = "/weftplane.lens.v1.LensQuery/QueryDeployEvents"
 	// LensQueryQueryReconciliationProcedure is the fully-qualified name of the LensQuery's
 	// QueryReconciliation RPC.
 	LensQueryQueryReconciliationProcedure = "/weftplane.lens.v1.LensQuery/QueryReconciliation"
 	// LensQueryQueryErrorRateProcedure is the fully-qualified name of the LensQuery's QueryErrorRate
 	// RPC.
 	LensQueryQueryErrorRateProcedure = "/weftplane.lens.v1.LensQuery/QueryErrorRate"
+	// LensQueryPutPriceEntryProcedure is the fully-qualified name of the LensQuery's PutPriceEntry RPC.
+	LensQueryPutPriceEntryProcedure = "/weftplane.lens.v1.LensQuery/PutPriceEntry"
+	// LensQueryListPriceEntriesProcedure is the fully-qualified name of the LensQuery's
+	// ListPriceEntries RPC.
+	LensQueryListPriceEntriesProcedure = "/weftplane.lens.v1.LensQuery/ListPriceEntries"
+	// LensQueryRequestPurgeProcedure is the fully-qualified name of the LensQuery's RequestPurge RPC.
+	LensQueryRequestPurgeProcedure = "/weftplane.lens.v1.LensQuery/RequestPurge"
+	// LensQueryGetPurgeStatusProcedure is the fully-qualified name of the LensQuery's GetPurgeStatus
+	// RPC.
+	LensQueryGetPurgeStatusProcedure = "/weftplane.lens.v1.LensQuery/GetPurgeStatus"
+	// LensQueryIngestDeployEventsProcedure is the fully-qualified name of the LensQuery's
+	// IngestDeployEvents RPC.
+	LensQueryIngestDeployEventsProcedure = "/weftplane.lens.v1.LensQuery/IngestDeployEvents"
+	// LensQueryPutWorkspaceTelemetrySettingsProcedure is the fully-qualified name of the LensQuery's
+	// PutWorkspaceTelemetrySettings RPC.
+	LensQueryPutWorkspaceTelemetrySettingsProcedure = "/weftplane.lens.v1.LensQuery/PutWorkspaceTelemetrySettings"
 )
 
 // LensQueryClient is a client for the weftplane.lens.v1.LensQuery service.
@@ -70,19 +89,42 @@ type LensQueryClient interface {
 	// Filter spans by time range, release, name, status, model; keyset
 	// pagination via the opaque 24h cursor.
 	QueryTraces(context.Context, *connect.Request[lensv1.QueryTracesRequest]) (*connect.Response[lensv1.QueryTracesResponse], error)
-	// Full span tree for one trace, ordered by (ts, span_id).
+	// Full span tree for one trace, ordered by (ts, span_id); opt-in
+	// redacted bodies are returned alongside the spans when stored.
 	GetTrace(context.Context, *connect.Request[lensv1.GetTraceRequest]) (*connect.Response[lensv1.GetTraceResponse], error)
 	// Deduplicated token records THROUGH the token_usage precedence view
 	// (§5.3) — never raw tables; optional group-by rollups.
 	QueryTokenUsage(context.Context, *connect.Request[lensv1.QueryTokenUsageRequest]) (*connect.Response[lensv1.QueryTokenUsageResponse], error)
 	// Cost attribution rollups (§6.3): workspace → project → release → day.
 	QueryCostRollup(context.Context, *connect.Request[lensv1.QueryCostRollupRequest]) (*connect.Response[lensv1.QueryCostRollupResponse], error)
+	// Release telemetry timeline from the deploy-event consumer (§3.3).
+	QueryDeployEvents(context.Context, *connect.Request[lensv1.QueryDeployEventsRequest]) (*connect.Response[lensv1.QueryDeployEventsResponse], error)
 	// Per-release agent-span-estimated vs provider-reported deltas (S4).
-	// Lens serves deltas only — the 5% judgment is the S4 eval leg.
+	// Lens serves reconciliation deltas only — the 5% judgment is the S4
+	// eval leg; Lens has no eval-scorecard or grading feature.
 	QueryReconciliation(context.Context, *connect.Request[lensv1.QueryReconciliationRequest]) (*connect.Response[lensv1.QueryReconciliationResponse], error)
 	// Error-rate time series per release/cluster. INTERNAL-ONLY: the
 	// sa/fleet allowlist (S5); human-class principals are denied.
 	QueryErrorRate(context.Context, *connect.Request[lensv1.QueryErrorRateRequest]) (*connect.Response[lensv1.QueryErrorRateResponse], error)
+	// Price-book management (§5.6): platform-admin only, effective-dated
+	// rows with monotonic valid_from and no overlapping effective ranges.
+	PutPriceEntry(context.Context, *connect.Request[lensv1.PutPriceEntryRequest]) (*connect.Response[lensv1.PutPriceEntryResponse], error)
+	ListPriceEntries(context.Context, *connect.Request[lensv1.ListPriceEntriesRequest]) (*connect.Response[lensv1.ListPriceEntriesResponse], error)
+	// GDPR-style delete (§5.7): requires the telemetry.admin capability scope
+	// or platform scope, plus workspace/project containment. The purge runs
+	// asynchronously; poll GetPurgeStatus for completion.
+	RequestPurge(context.Context, *connect.Request[lensv1.RequestPurgeRequest]) (*connect.Response[lensv1.RequestPurgeResponse], error)
+	GetPurgeStatus(context.Context, *connect.Request[lensv1.GetPurgeStatusRequest]) (*connect.Response[lensv1.GetPurgeStatusResponse], error)
+	// Internal event-stream consumer transport (§3.3): Core streams
+	// io.weftplane.* CloudEvents to Lens; unknown majors are skipped
+	// without advancing the Lens-held cursor, invalid payloads are dropped
+	// with a metric. INTERNAL-CLASS ONLY.
+	IngestDeployEvents(context.Context) *connect.ClientStreamForClient[lensv1.DeployEventEnvelope, lensv1.IngestDeployEventsResponse]
+	// Internal push of workspace telemetry settings (store_bodies opt-in +
+	// retention tier, §4.3). INTERNAL-CLASS ONLY; pushed entries expire
+	// after 60s and fail closed (bodies off, 7-day tier), while env-seeded
+	// LENS_WORKSPACE_SETTINGS entries are static and do not expire.
+	PutWorkspaceTelemetrySettings(context.Context, *connect.Request[lensv1.PutWorkspaceTelemetrySettingsRequest]) (*connect.Response[lensv1.PutWorkspaceTelemetrySettingsResponse], error)
 }
 
 // NewLensQueryClient constructs a client for the weftplane.lens.v1.LensQuery service. By default,
@@ -120,6 +162,12 @@ func NewLensQueryClient(httpClient connect.HTTPClient, baseURL string, opts ...c
 			connect.WithSchema(lensQueryMethods.ByName("QueryCostRollup")),
 			connect.WithClientOptions(opts...),
 		),
+		queryDeployEvents: connect.NewClient[lensv1.QueryDeployEventsRequest, lensv1.QueryDeployEventsResponse](
+			httpClient,
+			baseURL+LensQueryQueryDeployEventsProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("QueryDeployEvents")),
+			connect.WithClientOptions(opts...),
+		),
 		queryReconciliation: connect.NewClient[lensv1.QueryReconciliationRequest, lensv1.QueryReconciliationResponse](
 			httpClient,
 			baseURL+LensQueryQueryReconciliationProcedure,
@@ -132,17 +180,60 @@ func NewLensQueryClient(httpClient connect.HTTPClient, baseURL string, opts ...c
 			connect.WithSchema(lensQueryMethods.ByName("QueryErrorRate")),
 			connect.WithClientOptions(opts...),
 		),
+		putPriceEntry: connect.NewClient[lensv1.PutPriceEntryRequest, lensv1.PutPriceEntryResponse](
+			httpClient,
+			baseURL+LensQueryPutPriceEntryProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("PutPriceEntry")),
+			connect.WithClientOptions(opts...),
+		),
+		listPriceEntries: connect.NewClient[lensv1.ListPriceEntriesRequest, lensv1.ListPriceEntriesResponse](
+			httpClient,
+			baseURL+LensQueryListPriceEntriesProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("ListPriceEntries")),
+			connect.WithClientOptions(opts...),
+		),
+		requestPurge: connect.NewClient[lensv1.RequestPurgeRequest, lensv1.RequestPurgeResponse](
+			httpClient,
+			baseURL+LensQueryRequestPurgeProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("RequestPurge")),
+			connect.WithClientOptions(opts...),
+		),
+		getPurgeStatus: connect.NewClient[lensv1.GetPurgeStatusRequest, lensv1.GetPurgeStatusResponse](
+			httpClient,
+			baseURL+LensQueryGetPurgeStatusProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("GetPurgeStatus")),
+			connect.WithClientOptions(opts...),
+		),
+		ingestDeployEvents: connect.NewClient[lensv1.DeployEventEnvelope, lensv1.IngestDeployEventsResponse](
+			httpClient,
+			baseURL+LensQueryIngestDeployEventsProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("IngestDeployEvents")),
+			connect.WithClientOptions(opts...),
+		),
+		putWorkspaceTelemetrySettings: connect.NewClient[lensv1.PutWorkspaceTelemetrySettingsRequest, lensv1.PutWorkspaceTelemetrySettingsResponse](
+			httpClient,
+			baseURL+LensQueryPutWorkspaceTelemetrySettingsProcedure,
+			connect.WithSchema(lensQueryMethods.ByName("PutWorkspaceTelemetrySettings")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // lensQueryClient implements LensQueryClient.
 type lensQueryClient struct {
-	queryTraces         *connect.Client[lensv1.QueryTracesRequest, lensv1.QueryTracesResponse]
-	getTrace            *connect.Client[lensv1.GetTraceRequest, lensv1.GetTraceResponse]
-	queryTokenUsage     *connect.Client[lensv1.QueryTokenUsageRequest, lensv1.QueryTokenUsageResponse]
-	queryCostRollup     *connect.Client[lensv1.QueryCostRollupRequest, lensv1.QueryCostRollupResponse]
-	queryReconciliation *connect.Client[lensv1.QueryReconciliationRequest, lensv1.QueryReconciliationResponse]
-	queryErrorRate      *connect.Client[lensv1.QueryErrorRateRequest, lensv1.QueryErrorRateResponse]
+	queryTraces                   *connect.Client[lensv1.QueryTracesRequest, lensv1.QueryTracesResponse]
+	getTrace                      *connect.Client[lensv1.GetTraceRequest, lensv1.GetTraceResponse]
+	queryTokenUsage               *connect.Client[lensv1.QueryTokenUsageRequest, lensv1.QueryTokenUsageResponse]
+	queryCostRollup               *connect.Client[lensv1.QueryCostRollupRequest, lensv1.QueryCostRollupResponse]
+	queryDeployEvents             *connect.Client[lensv1.QueryDeployEventsRequest, lensv1.QueryDeployEventsResponse]
+	queryReconciliation           *connect.Client[lensv1.QueryReconciliationRequest, lensv1.QueryReconciliationResponse]
+	queryErrorRate                *connect.Client[lensv1.QueryErrorRateRequest, lensv1.QueryErrorRateResponse]
+	putPriceEntry                 *connect.Client[lensv1.PutPriceEntryRequest, lensv1.PutPriceEntryResponse]
+	listPriceEntries              *connect.Client[lensv1.ListPriceEntriesRequest, lensv1.ListPriceEntriesResponse]
+	requestPurge                  *connect.Client[lensv1.RequestPurgeRequest, lensv1.RequestPurgeResponse]
+	getPurgeStatus                *connect.Client[lensv1.GetPurgeStatusRequest, lensv1.GetPurgeStatusResponse]
+	ingestDeployEvents            *connect.Client[lensv1.DeployEventEnvelope, lensv1.IngestDeployEventsResponse]
+	putWorkspaceTelemetrySettings *connect.Client[lensv1.PutWorkspaceTelemetrySettingsRequest, lensv1.PutWorkspaceTelemetrySettingsResponse]
 }
 
 // QueryTraces calls weftplane.lens.v1.LensQuery.QueryTraces.
@@ -165,6 +256,11 @@ func (c *lensQueryClient) QueryCostRollup(ctx context.Context, req *connect.Requ
 	return c.queryCostRollup.CallUnary(ctx, req)
 }
 
+// QueryDeployEvents calls weftplane.lens.v1.LensQuery.QueryDeployEvents.
+func (c *lensQueryClient) QueryDeployEvents(ctx context.Context, req *connect.Request[lensv1.QueryDeployEventsRequest]) (*connect.Response[lensv1.QueryDeployEventsResponse], error) {
+	return c.queryDeployEvents.CallUnary(ctx, req)
+}
+
 // QueryReconciliation calls weftplane.lens.v1.LensQuery.QueryReconciliation.
 func (c *lensQueryClient) QueryReconciliation(ctx context.Context, req *connect.Request[lensv1.QueryReconciliationRequest]) (*connect.Response[lensv1.QueryReconciliationResponse], error) {
 	return c.queryReconciliation.CallUnary(ctx, req)
@@ -175,24 +271,77 @@ func (c *lensQueryClient) QueryErrorRate(ctx context.Context, req *connect.Reque
 	return c.queryErrorRate.CallUnary(ctx, req)
 }
 
+// PutPriceEntry calls weftplane.lens.v1.LensQuery.PutPriceEntry.
+func (c *lensQueryClient) PutPriceEntry(ctx context.Context, req *connect.Request[lensv1.PutPriceEntryRequest]) (*connect.Response[lensv1.PutPriceEntryResponse], error) {
+	return c.putPriceEntry.CallUnary(ctx, req)
+}
+
+// ListPriceEntries calls weftplane.lens.v1.LensQuery.ListPriceEntries.
+func (c *lensQueryClient) ListPriceEntries(ctx context.Context, req *connect.Request[lensv1.ListPriceEntriesRequest]) (*connect.Response[lensv1.ListPriceEntriesResponse], error) {
+	return c.listPriceEntries.CallUnary(ctx, req)
+}
+
+// RequestPurge calls weftplane.lens.v1.LensQuery.RequestPurge.
+func (c *lensQueryClient) RequestPurge(ctx context.Context, req *connect.Request[lensv1.RequestPurgeRequest]) (*connect.Response[lensv1.RequestPurgeResponse], error) {
+	return c.requestPurge.CallUnary(ctx, req)
+}
+
+// GetPurgeStatus calls weftplane.lens.v1.LensQuery.GetPurgeStatus.
+func (c *lensQueryClient) GetPurgeStatus(ctx context.Context, req *connect.Request[lensv1.GetPurgeStatusRequest]) (*connect.Response[lensv1.GetPurgeStatusResponse], error) {
+	return c.getPurgeStatus.CallUnary(ctx, req)
+}
+
+// IngestDeployEvents calls weftplane.lens.v1.LensQuery.IngestDeployEvents.
+func (c *lensQueryClient) IngestDeployEvents(ctx context.Context) *connect.ClientStreamForClient[lensv1.DeployEventEnvelope, lensv1.IngestDeployEventsResponse] {
+	return c.ingestDeployEvents.CallClientStream(ctx)
+}
+
+// PutWorkspaceTelemetrySettings calls weftplane.lens.v1.LensQuery.PutWorkspaceTelemetrySettings.
+func (c *lensQueryClient) PutWorkspaceTelemetrySettings(ctx context.Context, req *connect.Request[lensv1.PutWorkspaceTelemetrySettingsRequest]) (*connect.Response[lensv1.PutWorkspaceTelemetrySettingsResponse], error) {
+	return c.putWorkspaceTelemetrySettings.CallUnary(ctx, req)
+}
+
 // LensQueryHandler is an implementation of the weftplane.lens.v1.LensQuery service.
 type LensQueryHandler interface {
 	// Filter spans by time range, release, name, status, model; keyset
 	// pagination via the opaque 24h cursor.
 	QueryTraces(context.Context, *connect.Request[lensv1.QueryTracesRequest]) (*connect.Response[lensv1.QueryTracesResponse], error)
-	// Full span tree for one trace, ordered by (ts, span_id).
+	// Full span tree for one trace, ordered by (ts, span_id); opt-in
+	// redacted bodies are returned alongside the spans when stored.
 	GetTrace(context.Context, *connect.Request[lensv1.GetTraceRequest]) (*connect.Response[lensv1.GetTraceResponse], error)
 	// Deduplicated token records THROUGH the token_usage precedence view
 	// (§5.3) — never raw tables; optional group-by rollups.
 	QueryTokenUsage(context.Context, *connect.Request[lensv1.QueryTokenUsageRequest]) (*connect.Response[lensv1.QueryTokenUsageResponse], error)
 	// Cost attribution rollups (§6.3): workspace → project → release → day.
 	QueryCostRollup(context.Context, *connect.Request[lensv1.QueryCostRollupRequest]) (*connect.Response[lensv1.QueryCostRollupResponse], error)
+	// Release telemetry timeline from the deploy-event consumer (§3.3).
+	QueryDeployEvents(context.Context, *connect.Request[lensv1.QueryDeployEventsRequest]) (*connect.Response[lensv1.QueryDeployEventsResponse], error)
 	// Per-release agent-span-estimated vs provider-reported deltas (S4).
-	// Lens serves deltas only — the 5% judgment is the S4 eval leg.
+	// Lens serves reconciliation deltas only — the 5% judgment is the S4
+	// eval leg; Lens has no eval-scorecard or grading feature.
 	QueryReconciliation(context.Context, *connect.Request[lensv1.QueryReconciliationRequest]) (*connect.Response[lensv1.QueryReconciliationResponse], error)
 	// Error-rate time series per release/cluster. INTERNAL-ONLY: the
 	// sa/fleet allowlist (S5); human-class principals are denied.
 	QueryErrorRate(context.Context, *connect.Request[lensv1.QueryErrorRateRequest]) (*connect.Response[lensv1.QueryErrorRateResponse], error)
+	// Price-book management (§5.6): platform-admin only, effective-dated
+	// rows with monotonic valid_from and no overlapping effective ranges.
+	PutPriceEntry(context.Context, *connect.Request[lensv1.PutPriceEntryRequest]) (*connect.Response[lensv1.PutPriceEntryResponse], error)
+	ListPriceEntries(context.Context, *connect.Request[lensv1.ListPriceEntriesRequest]) (*connect.Response[lensv1.ListPriceEntriesResponse], error)
+	// GDPR-style delete (§5.7): requires the telemetry.admin capability scope
+	// or platform scope, plus workspace/project containment. The purge runs
+	// asynchronously; poll GetPurgeStatus for completion.
+	RequestPurge(context.Context, *connect.Request[lensv1.RequestPurgeRequest]) (*connect.Response[lensv1.RequestPurgeResponse], error)
+	GetPurgeStatus(context.Context, *connect.Request[lensv1.GetPurgeStatusRequest]) (*connect.Response[lensv1.GetPurgeStatusResponse], error)
+	// Internal event-stream consumer transport (§3.3): Core streams
+	// io.weftplane.* CloudEvents to Lens; unknown majors are skipped
+	// without advancing the Lens-held cursor, invalid payloads are dropped
+	// with a metric. INTERNAL-CLASS ONLY.
+	IngestDeployEvents(context.Context, *connect.ClientStream[lensv1.DeployEventEnvelope]) (*connect.Response[lensv1.IngestDeployEventsResponse], error)
+	// Internal push of workspace telemetry settings (store_bodies opt-in +
+	// retention tier, §4.3). INTERNAL-CLASS ONLY; pushed entries expire
+	// after 60s and fail closed (bodies off, 7-day tier), while env-seeded
+	// LENS_WORKSPACE_SETTINGS entries are static and do not expire.
+	PutWorkspaceTelemetrySettings(context.Context, *connect.Request[lensv1.PutWorkspaceTelemetrySettingsRequest]) (*connect.Response[lensv1.PutWorkspaceTelemetrySettingsResponse], error)
 }
 
 // NewLensQueryHandler builds an HTTP handler from the service implementation. It returns the path
@@ -226,6 +375,12 @@ func NewLensQueryHandler(svc LensQueryHandler, opts ...connect.HandlerOption) (s
 		connect.WithSchema(lensQueryMethods.ByName("QueryCostRollup")),
 		connect.WithHandlerOptions(opts...),
 	)
+	lensQueryQueryDeployEventsHandler := connect.NewUnaryHandler(
+		LensQueryQueryDeployEventsProcedure,
+		svc.QueryDeployEvents,
+		connect.WithSchema(lensQueryMethods.ByName("QueryDeployEvents")),
+		connect.WithHandlerOptions(opts...),
+	)
 	lensQueryQueryReconciliationHandler := connect.NewUnaryHandler(
 		LensQueryQueryReconciliationProcedure,
 		svc.QueryReconciliation,
@@ -238,6 +393,42 @@ func NewLensQueryHandler(svc LensQueryHandler, opts ...connect.HandlerOption) (s
 		connect.WithSchema(lensQueryMethods.ByName("QueryErrorRate")),
 		connect.WithHandlerOptions(opts...),
 	)
+	lensQueryPutPriceEntryHandler := connect.NewUnaryHandler(
+		LensQueryPutPriceEntryProcedure,
+		svc.PutPriceEntry,
+		connect.WithSchema(lensQueryMethods.ByName("PutPriceEntry")),
+		connect.WithHandlerOptions(opts...),
+	)
+	lensQueryListPriceEntriesHandler := connect.NewUnaryHandler(
+		LensQueryListPriceEntriesProcedure,
+		svc.ListPriceEntries,
+		connect.WithSchema(lensQueryMethods.ByName("ListPriceEntries")),
+		connect.WithHandlerOptions(opts...),
+	)
+	lensQueryRequestPurgeHandler := connect.NewUnaryHandler(
+		LensQueryRequestPurgeProcedure,
+		svc.RequestPurge,
+		connect.WithSchema(lensQueryMethods.ByName("RequestPurge")),
+		connect.WithHandlerOptions(opts...),
+	)
+	lensQueryGetPurgeStatusHandler := connect.NewUnaryHandler(
+		LensQueryGetPurgeStatusProcedure,
+		svc.GetPurgeStatus,
+		connect.WithSchema(lensQueryMethods.ByName("GetPurgeStatus")),
+		connect.WithHandlerOptions(opts...),
+	)
+	lensQueryIngestDeployEventsHandler := connect.NewClientStreamHandler(
+		LensQueryIngestDeployEventsProcedure,
+		svc.IngestDeployEvents,
+		connect.WithSchema(lensQueryMethods.ByName("IngestDeployEvents")),
+		connect.WithHandlerOptions(opts...),
+	)
+	lensQueryPutWorkspaceTelemetrySettingsHandler := connect.NewUnaryHandler(
+		LensQueryPutWorkspaceTelemetrySettingsProcedure,
+		svc.PutWorkspaceTelemetrySettings,
+		connect.WithSchema(lensQueryMethods.ByName("PutWorkspaceTelemetrySettings")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/weftplane.lens.v1.LensQuery/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case LensQueryQueryTracesProcedure:
@@ -248,10 +439,24 @@ func NewLensQueryHandler(svc LensQueryHandler, opts ...connect.HandlerOption) (s
 			lensQueryQueryTokenUsageHandler.ServeHTTP(w, r)
 		case LensQueryQueryCostRollupProcedure:
 			lensQueryQueryCostRollupHandler.ServeHTTP(w, r)
+		case LensQueryQueryDeployEventsProcedure:
+			lensQueryQueryDeployEventsHandler.ServeHTTP(w, r)
 		case LensQueryQueryReconciliationProcedure:
 			lensQueryQueryReconciliationHandler.ServeHTTP(w, r)
 		case LensQueryQueryErrorRateProcedure:
 			lensQueryQueryErrorRateHandler.ServeHTTP(w, r)
+		case LensQueryPutPriceEntryProcedure:
+			lensQueryPutPriceEntryHandler.ServeHTTP(w, r)
+		case LensQueryListPriceEntriesProcedure:
+			lensQueryListPriceEntriesHandler.ServeHTTP(w, r)
+		case LensQueryRequestPurgeProcedure:
+			lensQueryRequestPurgeHandler.ServeHTTP(w, r)
+		case LensQueryGetPurgeStatusProcedure:
+			lensQueryGetPurgeStatusHandler.ServeHTTP(w, r)
+		case LensQueryIngestDeployEventsProcedure:
+			lensQueryIngestDeployEventsHandler.ServeHTTP(w, r)
+		case LensQueryPutWorkspaceTelemetrySettingsProcedure:
+			lensQueryPutWorkspaceTelemetrySettingsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -277,10 +482,38 @@ func (UnimplementedLensQueryHandler) QueryCostRollup(context.Context, *connect.R
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.QueryCostRollup is not implemented"))
 }
 
+func (UnimplementedLensQueryHandler) QueryDeployEvents(context.Context, *connect.Request[lensv1.QueryDeployEventsRequest]) (*connect.Response[lensv1.QueryDeployEventsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.QueryDeployEvents is not implemented"))
+}
+
 func (UnimplementedLensQueryHandler) QueryReconciliation(context.Context, *connect.Request[lensv1.QueryReconciliationRequest]) (*connect.Response[lensv1.QueryReconciliationResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.QueryReconciliation is not implemented"))
 }
 
 func (UnimplementedLensQueryHandler) QueryErrorRate(context.Context, *connect.Request[lensv1.QueryErrorRateRequest]) (*connect.Response[lensv1.QueryErrorRateResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.QueryErrorRate is not implemented"))
+}
+
+func (UnimplementedLensQueryHandler) PutPriceEntry(context.Context, *connect.Request[lensv1.PutPriceEntryRequest]) (*connect.Response[lensv1.PutPriceEntryResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.PutPriceEntry is not implemented"))
+}
+
+func (UnimplementedLensQueryHandler) ListPriceEntries(context.Context, *connect.Request[lensv1.ListPriceEntriesRequest]) (*connect.Response[lensv1.ListPriceEntriesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.ListPriceEntries is not implemented"))
+}
+
+func (UnimplementedLensQueryHandler) RequestPurge(context.Context, *connect.Request[lensv1.RequestPurgeRequest]) (*connect.Response[lensv1.RequestPurgeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.RequestPurge is not implemented"))
+}
+
+func (UnimplementedLensQueryHandler) GetPurgeStatus(context.Context, *connect.Request[lensv1.GetPurgeStatusRequest]) (*connect.Response[lensv1.GetPurgeStatusResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.GetPurgeStatus is not implemented"))
+}
+
+func (UnimplementedLensQueryHandler) IngestDeployEvents(context.Context, *connect.ClientStream[lensv1.DeployEventEnvelope]) (*connect.Response[lensv1.IngestDeployEventsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.IngestDeployEvents is not implemented"))
+}
+
+func (UnimplementedLensQueryHandler) PutWorkspaceTelemetrySettings(context.Context, *connect.Request[lensv1.PutWorkspaceTelemetrySettingsRequest]) (*connect.Response[lensv1.PutWorkspaceTelemetrySettingsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("weftplane.lens.v1.LensQuery.PutWorkspaceTelemetrySettings is not implemented"))
 }

@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "weftplane-lens-collector.fullname" . }}-config
+  labels:
+    {{- include "weftplane-lens-collector.labels" . | nindent 4 }}
+data:
+  config.yaml: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:{{ .Values.receivers.otlp.grpcPort }}
+          http:
+            endpoint: 0.0.0.0:{{ .Values.receivers.otlp.httpPort }}
+    processors:
+      memory_limiter:
+        check_interval: {{ .Values.processors.memoryLimiter.checkInterval }}
+        limit_mib: {{ .Values.processors.memoryLimiter.limitMiB }}
+        spike_limit_mib: {{ .Values.processors.memoryLimiter.spikeLimitMiB }}
+      redaction:
+        allow_all_keys: true
+        blocked_values:
+          - '(?i)\bbearer\s+[a-z0-9._\-]{8,}'
+          - '(?i)x-api-key\s*[:=]\s*\S+'
+          - '(?i)api-key\s*[:=]\s*\S+'
+          - '(?i)authorization\s*[:=]\s*\S+'
+          - '(?i)sk-ant-[a-z0-9\-]{8,}|sk-proj-[a-zA-Z0-9_\-]{8,}|sk-svcacct-[a-zA-Z0-9_\-]{8,}|sk-[a-zA-Z0-9]{16,}'
+          - '\b(?:AKIA|ASIA)[A-Z0-9]{16}\b'
+          - '\bxox[baprs]-[0-9A-Za-z\-]{10,}\b'
+          - '\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b'
+      batch:
+        timeout: {{ .Values.processors.batch.timeout }}
+        send_batch_size: {{ .Values.processors.batch.sendBatchSize }}
+      {{- if .Values.resourceAttributes }}
+      resource:
+        attributes:
+          {{- toYaml .Values.resourceAttributes | nindent 10 }}
+      {{- end }}
+    exporters:
+      otlphttp:
+        traces_endpoint: {{ printf "%s/v1/traces" (required "lens.endpoint is required" .Values.lens.endpoint | trimSuffix "/") | quote }}
+        compression: {{ .Values.exporter.compression }}
+        timeout: {{ .Values.exporter.timeout }}
+        headers:
+          Authorization: "Bearer ${env:LENS_INGEST_TOKEN}"
+        sending_queue:
+          enabled: true
+          storage: file_storage
+          queue_size: {{ .Values.exporter.queueSize }}
+          num_consumers: {{ .Values.exporter.numConsumers }}
+        retry_on_failure:
+          enabled: true
+          initial_interval: {{ .Values.exporter.retryInitialInterval }}
+          max_interval: {{ .Values.exporter.retryMaxInterval }}
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:{{ .Values.service.healthPort }}
+      file_storage:
+        directory: /var/lib/otelcol/storage
+        timeout: 10s
+        compaction:
+          on_start: true
+          directory: /var/lib/otelcol/storage
+    service:
+      extensions: [health_check, file_storage]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors:
+            - memory_limiter
+            - redaction
+            {{- if .Values.resourceAttributes }}
+            - resource
+            {{- end }}
+            - batch
+          exporters: [otlphttp]
+      telemetry:
+        metrics:
+          address: 0.0.0.0:{{ .Values.service.metricsPort }}

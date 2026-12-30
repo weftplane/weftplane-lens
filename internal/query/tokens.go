@@ -20,9 +20,10 @@ import (
 // unreachable except through synthetic contexts in tests; Phase-6 mTLS
 // identity wiring swaps the transport, not the authz model.
 type Token struct {
-	Token  string   `json:"token"`
-	Class  string   `json:"class"`
-	Scopes []string `json:"scopes"`
+	Token       string   `json:"token"`
+	Class       string   `json:"class"`
+	Scopes      []string `json:"scopes"`
+	PrincipalID string   `json:"principal_id,omitempty"`
 }
 
 // ErrNoQueryTokens is the fail-closed signal: with no tokens configured
@@ -53,6 +54,9 @@ func ParseQueryTokens(s string) ([]Token, error) {
 		}
 		if t.Class != ClassHuman && t.Class != ClassInternal {
 			return nil, fmt.Errorf("query: token %d class must be %q or %q", i, ClassHuman, ClassInternal)
+		}
+		if t.PrincipalID != "" && !uuidShape(t.PrincipalID) {
+			return nil, fmt.Errorf("query: token %d principal_id must be a uuid", i)
 		}
 		if _, err := NewPrincipal(t.Scopes); err != nil {
 			return nil, fmt.Errorf("query: token %d: %w", i, err)

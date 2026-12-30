@@ -2,12 +2,14 @@ package otlp
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"regexp"
 	"sort"
 	"time"
+	"unicode/utf8"
 
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/weftplane/weftplane-lens/internal/metrics"
 	"github.com/weftplane/weftplane-lens/internal/redact"
+	"github.com/weftplane/weftplane-lens/internal/settings"
 	"github.com/weftplane/weftplane-lens/internal/store"
 )
 
@@ -34,6 +37,7 @@ const ingestSchemaVersion = 1
 const (
 	maxResourceAttrsBytes = 32 << 10
 	maxSpansPerExport     = 10_000
+	maxSpanBodyBytes      = 16 << 10
 )
 
 var digestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
@@ -45,13 +49,34 @@ type IngestReject struct {
 	Reason string
 }
 
-// ConvertSpans maps an export request to persistable rows, applying the
-// §7.2 redaction defense-in-depth pass, the §7.1 server-side stamping,
+// ConvertOptions carries per-export context. Settings is nil in tests and
+// when the snapshot is unavailable, which makes body storage fail closed.
+type ConvertOptions struct {
+	Settings *settings.Cache
+}
+
+// Converted is the full result of one OTLP export: spans, aggregate
+// metering rows, opt-in bodies, and per-span rejects.
+type Converted struct {
+	Spans   []store.SpanRow
+	Usage   []store.UsageRow
+	Bodies  []store.SpanBodyRow
+	Rejects []IngestReject
+}
+
+// ConvertSpans maps an export request to persistable span rows, applying
+// the §7.2 redaction defense-in-depth pass, the §7.1 server-side stamping,
 // and §5.1 validation. Dropped spans come back as rejects aligned to
-// export order; they never reach the store.
+// export order; they never reach the store. Compatibility wrapper — the
+// service uses Convert so aggregate rows and bodies are retained.
 func ConvertSpans(req *collectorpb.ExportTraceServiceRequest, b *Binding) ([]store.SpanRow, []IngestReject) {
-	var rows []store.SpanRow
-	var rejects []IngestReject
+	c := Convert(req, b, ConvertOptions{})
+	return c.Spans, c.Rejects
+}
+
+// Convert is the full conversion pipeline shared by gRPC and HTTP.
+func Convert(req *collectorpb.ExportTraceServiceRequest, b *Binding, opts ConvertOptions) Converted {
+	var out Converted
 	idx := 0
 	for _, rs := range req.GetResourceSpans() {
 		// The resource is identical for every span it carries: scrub,
@@ -65,30 +90,87 @@ func ConvertSpans(req *collectorpb.ExportTraceServiceRequest, b *Binding) ([]sto
 		for _, ss := range rs.GetScopeSpans() {
 			for _, sp := range ss.GetSpans() {
 				if idx >= maxSpansPerExport {
-					metrics.SpansRejected.WithLabelValues("export_size").Inc()
-					rejects = append(rejects, IngestReject{Index: idx, Reason: "export_size"})
+					out.Rejects = append(out.Rejects, IngestReject{Index: idx, Reason: rejectReason("export_size")})
 					idx++
 					continue
 				}
-				row, reason := convertSpan(resJSON, sp, b)
+				row, usage, bodies, reason := convertSpan(resJSON, sp, b, opts)
 				if reason != "" {
-					rejects = append(rejects, IngestReject{Index: idx, Reason: reason})
+					out.Rejects = append(out.Rejects, IngestReject{Index: idx, Reason: reason})
 				} else {
-					rows = append(rows, *row)
+					if row != nil {
+						out.Spans = append(out.Spans, *row)
+					}
+					if usage != nil {
+						out.Usage = append(out.Usage, *usage)
+					}
+					out.Bodies = append(out.Bodies, bodies...)
 				}
 				idx++
 			}
 		}
 	}
-	return rows, rejects
+	return out
+}
+
+func rejectReason(reason string) string {
+	metrics.SpansRejected.WithLabelValues(reason).Inc()
+	return reason
+}
+
+type bodyInput struct {
+	kind string
+	text string
+}
+
+// bodyAttrOrder is deterministic: the canonical weftplane.body.* names win
+// over the gen_ai.* aliases when both are present.
+var bodyAttrOrder = []struct {
+	key  string
+	kind string
+}{
+	{"weftplane.body.prompt", "prompt"},
+	{"weftplane.body.completion", "completion"},
+	{"weftplane.body.tool_input", "tool_input"},
+	{"weftplane.body.tool_output", "tool_output"},
+	{"gen_ai.prompt", "prompt"},
+	{"gen_ai.completion", "completion"},
+}
+
+// extractBodyInputs removes body attributes from the span attributes map
+// (they are never stored as generic attributes) and returns their raw text
+// for the opt-in body path.
+func extractBodyInputs(attrs map[string]json.RawMessage) []bodyInput {
+	var out []bodyInput
+	seen := make(map[string]bool, len(bodyAttrOrder))
+	for _, b := range bodyAttrOrder {
+		v, ok := attrs[b.key]
+		if !ok {
+			continue
+		}
+		delete(attrs, b.key)
+		if seen[b.kind] {
+			continue
+		}
+		seen[b.kind] = true
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			out = append(out, bodyInput{kind: b.kind, text: s})
+		} else {
+			out = append(out, bodyInput{kind: b.kind, text: string(v)})
+		}
+	}
+	return out
 }
 
 // convertSpan validates and maps one span. Event time is the span END
 // time (§5.1); the scrub pass runs before anything downstream sees the
-// free text. The reason return value is non-empty exactly when the span
-// is dropped.
-func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding) (*store.SpanRow, string) {
+// free text. Aggregate metering spans produce a UsageRow instead of a
+// SpanRow. The reason return value is non-empty exactly when the record is
+// dropped.
+func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding, opts ConvertOptions) (*store.SpanRow, *store.UsageRow, []store.SpanBodyRow, string) {
 	attrs := kvMap(sp.GetAttributes())
+	bodyInputs := extractBodyInputs(attrs)
 	if scrubJSONMap(attrs) {
 		metrics.RedactionHits.WithLabelValues("span_attributes").Inc()
 	}
@@ -97,16 +179,36 @@ func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding) (*store.SpanRow, 
 		name = c
 		metrics.RedactionHits.WithLabelValues("span_name").Inc()
 	}
+	statusMsg := ""
 	if st := sp.GetStatus(); st != nil && st.GetMessage() != "" {
 		if c, did := redact.String(st.GetMessage()); did {
 			st.Message = c
 			metrics.RedactionHits.WithLabelValues("span_status_message").Inc()
 		}
+		statusMsg = st.GetMessage()
 	}
 
-	reject := func(reason string) (*store.SpanRow, string) {
-		metrics.SpansRejected.WithLabelValues(reason).Inc()
-		return nil, reason
+	// Server-side stamping (§7.1): the binding's cluster wins over any
+	// client claim, and the workspace comes from the binding, never the
+	// wire. OTLP-only — the usage-v1 path carries release.cluster verbatim.
+	attrs["weftplane.cluster"], _ = json.Marshal(b.Cluster)
+	attrsJSON := mustJSON(attrs)
+
+	if spanLeak(name, statusMsg, attrsJSON, resJSON) {
+		metrics.RedactionLeakSuspected.Inc()
+		return nil, nil, nil, rejectReason("redaction_leak_suspected")
+	}
+
+	if isAggregate(attrs) {
+		usage, reason := convertAggregate(attrs, b)
+		if reason != "" {
+			return nil, nil, nil, rejectReason(reason)
+		}
+		return nil, usage, nil, ""
+	}
+
+	reject := func(reason string) (*store.SpanRow, *store.UsageRow, []store.SpanBodyRow, string) {
+		return nil, nil, nil, rejectReason(reason)
 	}
 
 	if len(sp.GetTraceId()) == 0 || len(sp.GetSpanId()) == 0 {
@@ -119,7 +221,7 @@ func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding) (*store.SpanRow, 
 	if version != ingestSchemaVersion {
 		v := fmt.Sprintf("%d", version)
 		metrics.SchemaRejected.WithLabelValues(v).Inc()
-		return nil, "unsupported_schema_version:" + v
+		return nil, nil, nil, "unsupported_schema_version:" + v
 	}
 	digest, ok := attrString(attrs, "weftplane.release.digest")
 	if !ok {
@@ -133,11 +235,6 @@ func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding) (*store.SpanRow, 
 		return reject("invalid_timing")
 	}
 
-	// Server-side stamping (§7.1): the binding's cluster wins over any
-	// client claim, and the workspace comes from the binding, never the
-	// wire. OTLP-only — the usage-v1 path carries release.cluster verbatim.
-	attrs["weftplane.cluster"], _ = json.Marshal(b.Cluster)
-
 	row := &store.SpanRow{
 		Ts:                 time.Unix(0, int64(end)).UTC(),
 		TraceID:            hex.EncodeToString(sp.GetTraceId()),
@@ -150,12 +247,10 @@ func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding) (*store.SpanRow, 
 		WorkspaceID:        b.WorkspaceID,
 		ReleaseDigest:      digest,
 		Cluster:            b.Cluster,
-		Attributes:         mustJSON(attrs),
+		Attributes:         attrsJSON,
 		ResourceAttributes: resJSON,
 		SchemaVersion:      ingestSchemaVersion,
-	}
-	if st := sp.GetStatus(); st != nil {
-		row.StatusMessage = st.GetMessage()
+		StatusMessage:      statusMsg,
 	}
 	if pid, ok := attrString(attrs, "weftplane.project_id"); ok && uuidPattern.MatchString(pid) {
 		p := pid
@@ -179,17 +274,257 @@ func convertSpan(resJSON []byte, sp *tracepb.Span, b *Binding) (*store.SpanRow, 
 		if !ok {
 			return reject("missing_required:gen_ai.request.model")
 		}
-		tin, ok := attrInt(attrs, "gen_ai.usage.input_tokens")
-		if !ok || tin < 0 {
+		if tin, ok := attrInt(attrs, "gen_ai.usage.input_tokens"); !ok || tin < 0 {
 			return reject("invalid_gen_ai_usage")
 		}
-		tout, ok := attrInt(attrs, "gen_ai.usage.output_tokens")
-		if !ok || tout < 0 {
+		if tout, ok := attrInt(attrs, "gen_ai.usage.output_tokens"); !ok || tout < 0 {
 			return reject("invalid_gen_ai_usage")
 		}
 		row.Provider, row.Model = provider, model
 	}
+
+	var bodies []store.SpanBodyRow
+	if len(bodyInputs) > 0 && opts.Settings != nil {
+		storeBodies, retentionDays := opts.Settings.BodyPolicy(b.WorkspaceID)
+		if storeBodies {
+			for _, bi := range bodyInputs {
+				if bi.text == "" {
+					continue
+				}
+				redacted, hits := redact.Apply(bi.text)
+				if len(hits) > 0 {
+					metrics.RedactionHits.WithLabelValues("span_body").Inc()
+				}
+				if redact.ContainsCredential(redacted) {
+					metrics.RedactionLeakSuspected.Inc()
+					return nil, nil, nil, rejectReason("redaction_leak_suspected")
+				}
+				stored, truncated := truncateUTF8(redacted, maxSpanBodyBytes)
+				bodies = append(bodies, store.SpanBodyRow{
+					Ts:               row.Ts,
+					TraceID:          row.TraceID,
+					SpanID:           row.SpanID,
+					WorkspaceID:      row.WorkspaceID,
+					Kind:             bi.kind,
+					BodyRedacted:     stored,
+					RedactionRuleset: redact.RulesetVersion,
+					CharCount:        utf8.RuneCountInString(stored),
+					Truncated:        truncated,
+					RetentionDays:    int16(retentionDays),
+				})
+			}
+		}
+	}
+
+	return row, nil, bodies, ""
+}
+
+func isAggregate(attrs map[string]json.RawMessage) bool {
+	v, ok := attrs["weftplane.ingest.aggregate"]
+	if !ok {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(v, &b) == nil && b {
+		return true
+	}
+	var n int64
+	if json.Unmarshal(v, &n) == nil && n == 1 {
+		return true
+	}
+	return false
+}
+
+// convertAggregate maps a 1-minute Gateway-metered aggregate span (§5.2)
+// to a usage_records row. dedup_key = {bucket_start}:{release_digest}:{model}:agg;
+// canonical hash is derived from that key so redelivery is a no-op and the
+// aggregate never collides with per-request dedup keys.
+func convertAggregate(attrs map[string]json.RawMessage, b *Binding) (*store.UsageRow, string) {
+	version, ok := attrInt(attrs, "weftplane.ingest.schema_version")
+	if !ok {
+		return nil, "missing_required:weftplane.ingest.schema_version"
+	}
+	if version != ingestSchemaVersion {
+		v := fmt.Sprintf("%d", version)
+		metrics.SchemaRejected.WithLabelValues(v).Inc()
+		return nil, "unsupported_schema_version:" + v
+	}
+	digest, ok := attrString(attrs, "weftplane.release.digest")
+	if !ok {
+		return nil, "missing_required:weftplane.release.digest"
+	}
+	if !digestPattern.MatchString(digest) {
+		return nil, "invalid_release_digest"
+	}
+	bucketStart, ok := attrTime(attrs, "weftplane.ingest.bucket_start")
+	if !ok {
+		return nil, "missing_required:weftplane.ingest.bucket_start"
+	}
+	window, ok := attrInt(attrs, "weftplane.ingest.window_seconds")
+	if !ok {
+		return nil, "missing_required:weftplane.ingest.window_seconds"
+	}
+	if window != 60 {
+		return nil, "invalid_aggregate_window"
+	}
+	requests, ok := attrInt(attrs, "weftplane.ingest.request_count")
+	if !ok {
+		return nil, "missing_required:weftplane.ingest.request_count"
+	}
+	if requests < 0 {
+		return nil, "invalid_aggregate_requests"
+	}
+	provider, ok := attrString(attrs, "gen_ai.system")
+	if !ok || provider == "" {
+		return nil, "missing_required:gen_ai.system"
+	}
+	model, ok := attrString(attrs, "gen_ai.request.model")
+	if !ok || model == "" {
+		return nil, "missing_required:gen_ai.request.model"
+	}
+	tin, ok := attrInt(attrs, "gen_ai.usage.input_tokens")
+	if !ok || tin < 0 {
+		return nil, "invalid_gen_ai_usage"
+	}
+	tout, ok := attrInt(attrs, "gen_ai.usage.output_tokens")
+	if !ok || tout < 0 {
+		return nil, "invalid_gen_ai_usage"
+	}
+	cacheRead, ok := attrInt(attrs, "gen_ai.usage.cache_read_tokens")
+	if !ok {
+		cacheRead = 0
+	}
+	if cacheRead < 0 {
+		return nil, "invalid_gen_ai_usage"
+	}
+	cacheWrite, ok := attrInt(attrs, "gen_ai.usage.cache_write_tokens")
+	if !ok {
+		cacheWrite = 0
+	}
+	if cacheWrite < 0 {
+		return nil, "invalid_gen_ai_usage"
+	}
+	usageSource := "estimated"
+	if ts, ok := attrString(attrs, "weftplane.ingest.token_source"); ok {
+		switch ts {
+		case "", "estimated":
+			usageSource = "estimated"
+		case "provider-reported", "provider_reported":
+			usageSource = "provider-reported"
+		default:
+			return nil, "invalid_usage_source"
+		}
+	}
+
+	row := &store.UsageRow{
+		UsageSchemaVersion: ingestSchemaVersion,
+		EventTime:          bucketStart,
+		Class:              "model",
+		WorkspaceID:        b.WorkspaceID,
+		ReleaseCluster:     b.Cluster,
+		ReleaseDigest:      digest,
+		Provider:           provider,
+		Model:              model,
+		TokensIn:           tin,
+		TokensOut:          tout,
+		CacheReadTokens:    cacheRead,
+		CacheWriteTokens:   cacheWrite,
+		UsageSource:        usageSource,
+		BudgetScopes:       []byte("[]"),
+		Raw:                mustJSON(attrs),
+		Aggregate:          true,
+		AggregateRequests:  requests,
+	}
+	if pid, ok := attrString(attrs, "weftplane.project_id"); ok && pid != "" {
+		if !uuidPattern.MatchString(pid) {
+			return nil, "invalid_project_id"
+		}
+		row.ProjectID = &pid
+	}
+	if ns, ok := attrString(attrs, "weftplane.release.namespace"); ok {
+		row.ReleaseNamespace = ns
+	}
+	if nm, ok := attrString(attrs, "weftplane.release.name"); ok {
+		row.ReleaseName = nm
+	}
+	if amountRaw, hasAmount := attrs["weftplane.cost.amount_micros"]; hasAmount {
+		var amount int64
+		if err := json.Unmarshal(amountRaw, &amount); err != nil || amount < 0 {
+			return nil, "invalid_cost"
+		}
+		currency, ok := attrString(attrs, "weftplane.cost.currency")
+		if !ok || currency == "" {
+			return nil, "invalid_cost"
+		}
+		row.CostMicros = &amount
+		row.CostCurrency = &currency
+		if verRaw, hasVer := attrs["weftplane.cost.price_table_version"]; hasVer {
+			var ver int64
+			if err := json.Unmarshal(verRaw, &ver); err != nil || ver < 1 {
+				return nil, "invalid_cost"
+			}
+			v := int32(ver)
+			row.PriceTableVersion = &v
+		}
+	} else if _, hasCurrency := attrs["weftplane.cost.currency"]; hasCurrency {
+		return nil, "invalid_cost"
+	}
+
+	dedupKey := bucketStart.UTC().Format(time.RFC3339) + ":" + digest + ":" + model + ":agg"
+	row.AggregateKey = &dedupKey
+	hash := sha256.Sum256([]byte("aggregate:" + b.WorkspaceID + ":" + dedupKey))
+	row.CanonicalHash = hash[:]
 	return row, ""
+}
+
+func attrTime(m map[string]json.RawMessage, key string) (time.Time, bool) {
+	v, ok := m[key]
+	if !ok {
+		return time.Time{}, false
+	}
+	var s string
+	if json.Unmarshal(v, &s) == nil {
+		t, err := time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return time.Time{}, false
+		}
+		return t.UTC(), true
+	}
+	var n int64
+	if json.Unmarshal(v, &n) == nil {
+		if n > 1e15 {
+			return time.Unix(0, n).UTC(), true
+		}
+		return time.Unix(n, 0).UTC(), true
+	}
+	return time.Time{}, false
+}
+
+func spanLeak(parts ...any) bool {
+	for _, p := range parts {
+		switch v := p.(type) {
+		case string:
+			if redact.ContainsCredential(v) {
+				return true
+			}
+		case []byte:
+			if redact.ContainsCredentialJSON(v) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func truncateUTF8(s string, max int) (string, bool) {
+	if len(s) <= max {
+		return s, false
+	}
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut], true
 }
 
 func kvMap(kvs []*commonpb.KeyValue) map[string]json.RawMessage {
@@ -284,22 +619,15 @@ func anyToJSON(v *commonpb.AnyValue) (json.RawMessage, bool) {
 	}
 }
 
-// scrubJSONMap redacts credential-shaped strings anywhere in the map's
-// JSON tree (values, nested kvlists, arrays) and reports whether it hit.
-// Keys are semantic-convention names and stay untouched.
+// scrubJSONMap redacts credential-shaped and PII-shaped strings anywhere
+// in the map's JSON tree (values, nested kvlists, arrays) and reports
+// whether it hit. Keys are scrubbed via redactKey in kvMap.
 func scrubJSONMap(m map[string]json.RawMessage) bool {
 	hit := false
 	for k, v := range m {
-		rk := redactKey(k)
 		nv, did := scrubJSON(v)
 		if did {
 			hit = true
-		}
-		if rk != k {
-			delete(m, k)
-			m[rk] = nv
-			hit = true
-			continue
 		}
 		m[k] = nv
 	}

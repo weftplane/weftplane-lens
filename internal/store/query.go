@@ -180,9 +180,9 @@ func (s *Store) QueryTraces(ctx context.Context, q TraceQuery) ([]SpanRow, error
 		w.args, scanSpan)
 }
 
-// GetTrace returns one trace's spans ordered by (ts, span_id). The spans
-// carry only scrubbed attributes — lens stores no request/response
-// bodies, so §7.2's body opt-in has no payload here by construction.
+// GetTrace returns one trace's spans ordered by (ts, span_id). Attribute
+// payloads are scrubbed; opt-in bodies live separately in lens.span_bodies
+// and are never merged into span attributes.
 func (s *Store) GetTrace(ctx context.Context, workspace, traceID string, projects []string, limit int) ([]SpanRow, error) {
 	w := &whereBuilder{}
 	w.add("workspace_id = $%d::uuid", workspace)
@@ -257,6 +257,8 @@ type UsageHit struct {
 	CostCurrency     *string
 	SourceKind       string
 	DedupKey         string
+	Aggregate        bool
+	Requests         int64
 }
 
 // QueryTokenUsage reads the precedence view in record mode, keyset-
@@ -267,7 +269,8 @@ func (s *Store) QueryTokenUsage(ctx context.Context, q UsageQuery) ([]UsageHit, 
 	sql := `select workspace_id, project_id, release_cluster, release_namespace,
 		release_name, release_digest, event_time, provider, model,
 		tokens_in, tokens_out, cache_read_tokens, cache_write_tokens,
-		token_source, cost_micros, cost_currency, source_kind, dedup_key
+		token_source, cost_micros, cost_currency, source_kind, dedup_key,
+		aggregate, requests
 		from lens.token_usage where ` + w.where() +
 		` order by event_time, dedup_key limit ` + strconv.Itoa(q.Limit)
 	return read(ctx, s, sql, w.args, func(rows pgx.Rows) (UsageHit, int, error) {
@@ -276,7 +279,7 @@ func (s *Store) QueryTokenUsage(ctx context.Context, q UsageQuery) ([]UsageHit, 
 			&h.ReleaseNamespace, &h.ReleaseName, &h.ReleaseDigest, &h.EventTime,
 			&h.Provider, &h.Model, &h.TokensIn, &h.TokensOut, &h.CacheRead,
 			&h.CacheWrite, &h.TokenSource, &h.CostMicros, &h.CostCurrency,
-			&h.SourceKind, &h.DedupKey)
+			&h.SourceKind, &h.DedupKey, &h.Aggregate, &h.Requests)
 		return h, 0, err
 	})
 }
@@ -375,6 +378,7 @@ type UsageGroupHit struct {
 	TokensIn      int64
 	TokensOut     int64
 	Records       int64
+	Requests      int64
 }
 
 // QueryTokenUsageGroups reads the precedence view in group mode.
@@ -390,12 +394,12 @@ func (s *Store) QueryTokenUsageGroups(ctx context.Context, q UsageQuery) ([]Usag
 			return nil, err
 		}
 	}
-	sql := `select ` + strings.Join(ds.exprs, ", ") + `, sum(tokens_in), sum(tokens_out), count(*)
+	sql := `select ` + strings.Join(ds.exprs, ", ") + `, sum(tokens_in), sum(tokens_out), count(*), sum(requests)
 		from lens.token_usage where ` + w.where() + ` group by ` + ordinalList(len(dims)) +
 		` order by ` + ordinalList(len(dims)) + ` limit ` + strconv.Itoa(q.Limit)
 	return read(ctx, s, sql, w.args, func(rows pgx.Rows) (UsageGroupHit, int, error) {
 		var h UsageGroupHit
-		tail := []any{&h.TokensIn, &h.TokensOut, &h.Records}
+		tail := []any{&h.TokensIn, &h.TokensOut, &h.Records, &h.Requests}
 		if err := rows.Scan(append(ds.dests, tail...)...); err != nil {
 			return h, 0, err
 		}
@@ -580,6 +584,7 @@ func (s *Store) QueryErrorRate(ctx context.Context, q ErrorRateQuery) ([]ErrorRa
 
 // DeployEventRow mirrors lens.deploy_events (§3.3 consumer payload).
 type DeployEventRow struct {
+	ID               int64
 	EventID          string
 	EventTime        time.Time
 	Type             string
@@ -593,9 +598,8 @@ type DeployEventRow struct {
 	Data             []byte // jsonb
 }
 
-// InsertDeployEvent is the deploy-events stub's INSERT-path seam: the
-// future Core stream consumer (B4) calls it; redelivery of an event_id
-// is a no-op.
+// InsertDeployEvent is the deploy-event consumer's INSERT path: redelivery
+// of an event_id is a no-op.
 func (s *Store) InsertDeployEvent(ctx context.Context, r DeployEventRow) (int, error) {
 	var inserted int
 	err := s.Pool.QueryRow(ctx, `with ins as (
