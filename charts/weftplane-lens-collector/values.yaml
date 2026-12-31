@@ -5,7 +5,11 @@
 
 image:
   repository: otel/opentelemetry-collector-contrib
-  tag: "0.115.0"
+  tag: "0.115.1"
+  # Pinned digest for otel/opentelemetry-collector-contrib:0.115.1, resolved
+  # with docker buildx imagetools inspect (unset DOCKER_DEFAULT_PLATFORM).
+  # When set, the image renders repository@digest; clear digest to use tag.
+  digest: "sha256:d2da12c4336a79758826700be9e21ecf4a9f7d945b7f8a58ba55ee3fa45427c8"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -38,16 +42,32 @@ service:
   healthPort: 13133
 
 storage:
-  # Host path for file_storage WAL/queue; DirectoryOrCreate creates it
-  # root:root 0755, so a root initContainer chowns/chmods it for the
-  # non-root collector UID. Alternatively pre-create it on every node as
-  # UID/GID 10001 mode 0750 and disable initContainer.
+  # file_storage WAL/queue backend:
+  #   emptyDir — default, safe under restricted Pod Security (no hostPath,
+  #              no root initContainer); queue is node/pod ephemeral.
+  #   hostPath — opt-in node-local persistence; see storage.path and
+  #              storage.initContainer (and README pre-create alternative).
+  type: emptyDir
+  emptyDir:
+    sizeLimit: ""
+  # Host path used only when storage.type=hostPath. DirectoryOrCreate creates
+  # it root:root 0755, so a root initContainer is required unless the
+  # directory is pre-created as UID/GID 10001 mode 0750 on every node.
   path: /var/lib/weftplane-lens-collector
+  hostPath:
+    type: DirectoryOrCreate
+  # Disabled by default. Only valid with storage.type=hostPath; runs a root
+  # initContainer (CHOWN/FOWNER capabilities only) to chmod 0750/chown the
+  # hostPath to securityContext.runAsUser/runAsGroup. Prefer pre-creating the
+  # directory instead under restricted Pod Security.
   initContainer:
-    enabled: true
+    enabled: false
     image:
       repository: busybox
       tag: "1.36.1"
+      # Pinned digest for busybox:1.36.1 (docker buildx imagetools inspect).
+      # When set, the image renders repository@digest; clear digest to use tag.
+      digest: "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
       pullPolicy: IfNotPresent
 
 processors:

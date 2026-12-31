@@ -1,3 +1,6 @@
+{{- include "weftplane-lens.validateTelemetry" . }}
+{{- $otlpEnabled := or .Values.telemetry.otlp.enabled .Values.otlpBindings }}
+{{- $queryEnabled := or .Values.telemetry.query.enabled .Values.queryTokens }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,6 +16,8 @@ spec:
     metadata:
       labels:
         {{- include "weftplane-lens.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/telemetry: {{ include "weftplane-lens.telemetryChecksum" . | sha256sum | quote }}
     spec:
       # Lens talks to Postgres and its own listeners only — no API reads,
       # no informers (§3.1).
@@ -30,7 +35,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: {{ .Chart.Name }}
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}"
+          image: {{ include "weftplane-lens.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           env:
             {{- if .Values.database.url }}
@@ -51,14 +56,16 @@ spec:
                 secretKeyRef:
                   name: {{ include "weftplane-lens.secretName" . }}
                   key: {{ include "weftplane-lens.ingestTokensKey" . }}
-            {{- if .Values.otlpBindings }}
+            {{- if $otlpEnabled }}
             - name: LENS_OTLP_BINDINGS
               valueFrom:
                 secretKeyRef:
                   name: {{ include "weftplane-lens.secretName" . }}
                   key: otlp-bindings
+            - name: LENS_OTLP_GRPC_ADDR
+              value: {{ printf ":%d" (int .Values.otlpGrpcPort) | quote }}
             {{- end }}
-            {{- if .Values.queryTokens }}
+            {{- if $queryEnabled }}
             - name: LENS_QUERY_TOKENS
               valueFrom:
                 secretKeyRef:
@@ -69,13 +76,11 @@ spec:
                 secretKeyRef:
                   name: {{ include "weftplane-lens.secretName" . }}
                   key: cursor-key
+            - name: LENS_QUERY_ADDR
+              value: {{ printf ":%d" (int .Values.queryPort) | quote }}
             {{- end }}
             - name: LENS_INGEST_ADDR
               value: {{ printf ":%d" (int .Values.ingestPort) | quote }}
-            - name: LENS_OTLP_GRPC_ADDR
-              value: {{ printf ":%d" (int .Values.otlpGrpcPort) | quote }}
-            - name: LENS_QUERY_ADDR
-              value: {{ printf ":%d" (int .Values.queryPort) | quote }}
             - name: LENS_OPS_ADDR
               value: {{ printf ":%d" (int .Values.opsPort) | quote }}
             - name: LENS_QUOTA_CLUSTER_SPANS_PER_SEC

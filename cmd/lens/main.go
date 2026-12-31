@@ -50,6 +50,36 @@ func durationEnv(key string, def time.Duration) (time.Duration, error) {
 	return v, nil
 }
 
+// otlpListenerEnabled gates the OTLP surface: with no bindings neither the
+// /v1/traces route nor the gRPC listener is started (no OTLP ports open).
+func otlpListenerEnabled(bindings []otlp.Binding) bool {
+	return len(bindings) > 0
+}
+
+// buildIngestMux mounts usage-v1 unconditionally and OTLP/HTTP only when
+// bindings exist, so a disabled OTLP surface is absent rather than
+// unauthorized-but-mounted.
+func buildIngestMux(usage interface{ Mount(*http.ServeMux) }, svc *otlp.Service, bindings []otlp.Binding) *http.ServeMux {
+	mux := http.NewServeMux()
+	usage.Mount(mux)
+	if otlpListenerEnabled(bindings) {
+		svc.MountHTTP(mux)
+	}
+	return mux
+}
+
+// listenerLogArgs names only the listeners actually opened.
+func listenerLogArgs(ingestAddr, opsAddr, grpcAddr, queryAddr string, otlpEnabled, queryEnabled bool) []any {
+	args := []any{"ingest", ingestAddr, "ops", opsAddr}
+	if otlpEnabled {
+		args = append(args, "otlp-grpc", grpcAddr)
+	}
+	if queryEnabled {
+		args = append(args, "query", queryAddr)
+	}
+	return args
+}
+
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -163,12 +193,10 @@ func main() {
 	limiter := quota.New(quotaCfg, nil)
 	ingestHandler := ingest.New(st, trimmed, logger)
 	ingestHandler.SetLimiter(limiter)
-	ingestMux := http.NewServeMux()
-	ingestHandler.Mount(ingestMux)
 	svc := otlp.New(st, bindings, logger)
 	svc.SetLimiter(limiter)
 	svc.SetSettings(settingsCache)
-	svc.MountHTTP(ingestMux)
+	ingestMux := buildIngestMux(ingestHandler, svc, bindings)
 	ingestAddr := env("LENS_INGEST_ADDR", ":4318")
 
 	opsMux := http.NewServeMux()
@@ -200,22 +228,25 @@ func main() {
 
 	// OTLP/gRPC on 4317 (bearer-only per the final auth ruling; TLS
 	// terminates upstream). Keepalives keep long-idle upstream links alive.
+	// With no bindings configured OTLP is disabled and the listener never
+	// opens (no 4317 port; /v1/traces is not mounted on 4318 either).
+	otlpEnabled := otlpListenerEnabled(bindings)
 	grpcAddr := env("LENS_OTLP_GRPC_ADDR", ":4317")
-	grpcLis, err := net.Listen("tcp", grpcAddr)
-	if err != nil {
-		logger.Error("grpc listen failed", "err", err)
-		os.Exit(1)
+	var grpcSrv *grpc.Server
+	if otlpEnabled {
+		grpcLis, err := net.Listen("tcp", grpcAddr)
+		if err != nil {
+			logger.Error("grpc listen failed", "err", err)
+			os.Exit(1)
+		}
+		grpcSrv = grpc.NewServer(grpc.KeepaliveParams(keepalive.ServerParameters{
+			Time:    30 * time.Second,
+			Timeout: 10 * time.Second,
+		}))
+		collectorpb.RegisterTraceServiceServer(grpcSrv, svc)
+		go func() { errCh <- grpcSrv.Serve(grpcLis) }()
 	}
-	grpcSrv := grpc.NewServer(grpc.KeepaliveParams(keepalive.ServerParameters{
-		Time:    30 * time.Second,
-		Timeout: 10 * time.Second,
-	}))
-	collectorpb.RegisterTraceServiceServer(grpcSrv, svc)
-	go func() { errCh <- grpcSrv.Serve(grpcLis) }()
-	logArgs := []any{"ingest", ingestAddr, "otlp-grpc", grpcAddr, "ops", opsAddr}
-	if queryHandler != nil {
-		logArgs = append(logArgs, "query", queryAddr)
-	}
+	logArgs := listenerLogArgs(ingestAddr, opsAddr, grpcAddr, queryAddr, otlpEnabled, queryHandler != nil)
 	logger.Info("lens up", logArgs...)
 
 	var bg sync.WaitGroup
@@ -279,7 +310,9 @@ func main() {
 	for _, srv := range servers {
 		_ = srv.Shutdown(shutdownCtx)
 	}
-	grpcSrv.GracefulStop()
+	if grpcSrv != nil {
+		grpcSrv.GracefulStop()
+	}
 	if err := qsvc.Shutdown(shutdownCtx); err != nil {
 		logger.Error("purge shutdown", "err", err)
 	}

@@ -92,3 +92,60 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build image
         run: docker build .
+
+  chart:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Helm
+        uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4.3.1
+      - name: Lint chart
+        run: helm lint chart
+      - name: Render chart
+        run: helm template weftplane-lens chart --set database.urlSecret=lens-db >/dev/null
+      - name: Render telemetry-enabled chart
+        run: |
+          helm template weftplane-lens chart \
+            --set database.urlSecret=lens-db \
+            --set telemetry.otlp.enabled=true \
+            --set telemetry.otlp.cluster=ci \
+            --set telemetry.otlp.workspaceId=00000000-0000-4000-8000-000000000000 \
+            --set telemetry.query.enabled=true >/dev/null
+      - name: Reject chart missing database.url/urlSecret
+        run: |
+          if helm template weftplane-lens chart >/dev/null 2>&1; then
+            echo "::error::render without database.url/urlSecret succeeded, want rc 1"
+            exit 1
+          else
+            rc=$?
+          fi
+          if [ "${rc}" -ne 1 ]; then
+            echo "::error::render without database.url/urlSecret exited ${rc}, want 1"
+            exit 1
+          fi
+      - name: Reject malformed image.digest
+        run: |
+          if helm template weftplane-lens chart --set database.urlSecret=lens-db --set image.digest=sha256:bad >/dev/null 2>&1; then
+            echo "::error::malformed image.digest succeeded, want rc 1"
+            exit 1
+          else
+            rc=$?
+          fi
+          if [ "${rc}" -ne 1 ]; then
+            echo "::error::malformed image.digest exited ${rc}, want 1"
+            exit 1
+          fi
+      - name: Reject malformed legacy token JSON
+        run: |
+          for key in otlpBindings queryTokens; do
+            if helm template weftplane-lens chart --set database.urlSecret=lens-db \
+              --set-string "$key=[{bad" >/dev/null 2>&1; then
+              echo "::error::malformed $key succeeded, want rc 1"
+              exit 1
+            fi
+          done
+          helm template weftplane-lens chart --set database.urlSecret=lens-db \
+            --set-string 'otlpBindings=[]' >/dev/null

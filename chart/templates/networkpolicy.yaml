@@ -1,3 +1,6 @@
+{{- if not (kindIs "bool" .Values.networkPolicy.enabled) }}
+{{- fail (printf "weftplane-lens: networkPolicy.enabled must be a boolean (true/false), got %s" (kindOf .Values.networkPolicy.enabled)) }}
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 {{- $queryFrom := list -}}
 {{- if .Values.networkPolicy.ingress.querySameNamespace -}}

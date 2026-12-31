@@ -24,12 +24,15 @@ see the [platform documentation](https://github.com/weftplane/weftplane/tree/mai
   list and never fail the batch. Aggregate metering records and price-book
   resolution are supported for producers without per-call detail.
 - **OTLP trace receivers** (`internal/otlp`) — OTLP/gRPC on 4317 and
-  OTLP/HTTP on 4318 (`POST /v1/traces`). Per-cluster token bindings stamp
+  OTLP/HTTP on 4318 (`POST /v1/traces`) when OTLP bindings are configured.
+  Per-cluster token bindings stamp
   cluster and workspace server-side; client identity claims are never trusted
   (§7.1). Invalid spans are dropped with a metric and reported via OTLP
   `partial_success`, never a retryable failure. Aggregate metering spans
   (`weftplane.ingest.aggregate`) and opt-in prompt/completion/tool bodies are
-  converted to usage rows and `span_bodies`.
+  converted to usage rows and `span_bodies`. With no bindings configured,
+  OTLP is disabled: the `/v1/traces` route is not mounted and the 4317
+  gRPC listener is never opened (no OTLP ports).
 - **Ingest quotas** (`internal/quota`) — per-pod cluster/workspace token
   buckets for spans and request bytes (`LENS_QUOTA_*`), refused atomically
   per batch with HTTP 429 `application/problem+json`
@@ -65,12 +68,35 @@ see the [platform documentation](https://github.com/weftplane/weftplane/tree/mai
   `lens-api` Services, quotas/retention/canary/settings env wiring, a single
   token Secret with fail-guards, a default-deny NetworkPolicy (DNS + Postgres
   egress only, query API 9443 ingress restricted to same-namespace pods by
-  default unless `networkPolicy.ingress.queryFrom` adds peers), and no
+  default unless `networkPolicy.ingress.queryFrom` adds peers), optional
+  `image.digest` pinning (`repository@sha256:...`), and no
   Kubernetes API access
-  (`automountServiceAccountToken: false`). `charts/weftplane-lens-collector/`
+  (`automountServiceAccountToken: false`). A structured `telemetry` values
+  block enables OTLP and/or the query API in one place: when
+  `ingestToken.create=true` the chart self-provisions `otlp-bindings`,
+  `query-tokens`, `cursor-key`, and the Console's raw `lens-query-token` key,
+  reusing stored live Secret values across upgrades (rotation = delete the
+  Secret and upgrade) and rolling the pod via a telemetry checksum
+  annotation. Explicit token values (`ingestToken.token`, `ingestToken.tokens`
+  entries, `telemetry.otlp.token`, `telemetry.query.token`, cursor keys, and
+  every token in legacy `otlpBindings`/`queryTokens` JSON) must be at least
+  32 characters or the render fails; empty values still generate/reuse.
+  With `ingestToken.create=false` the chart renders no Secret and does not
+  validate external Secret contents, so the operator must pre-create the keys
+  Lens reads (`token` or `tokens`, plus `otlp-bindings`, `query-tokens`,
+  `cursor-key`, and `lens-query-token` as enabled — see
+  [chart/README.md](chart/README.md#external-secret-ingesttokencreatefalse))
+  with >=32-character tokens. The server itself enforces only cursor-key >=32
+  chars; ingest/OTLP/query tokens are length-unchecked, and the checksum
+  annotation is a render-time rollout trigger only, not tamper protection.
+  On a fresh install no Secret exists at render time, so the first later
+  `helm upgrade` sees the stored Secret and performs one rolling restart
+  (subsequent upgrades are stable).
+  `charts/weftplane-lens-collector/`
   is the optional edge collector DaemonSet chart for T2/T3 topologies: it
-  includes a root `storage-init` initContainer to chown/chmod the hostPath
-  queue (or pre-create it as UID 10001) and a default NetworkPolicy allowing
+  defaults to an unprivileged `emptyDir` queue (hostPath plus the root
+  `storage-init` initContainer are opt-in), pins collector and busybox images
+  by digest, and ships a default NetworkPolicy allowing
   OTLP ingress, ops/metrics ingress, cluster DNS, and egress to the
   `lens.endpoint` host/port.
 
@@ -80,7 +106,7 @@ The chart is published as an OCI artifact at the image repository name. Pin the
 version:
 
 ```sh
-helm install weftplane-lens oci://ghcr.io/weftplane/weftplane-lens --version 1.0.2 \
+helm install weftplane-lens oci://ghcr.io/weftplane/weftplane-lens --version 1.0.3 \
   --namespace weftplane --create-namespace \
   --set database.urlSecret=lens-dsn \
   --set ingestToken.name=lens-ingest-token
@@ -92,7 +118,15 @@ creates the NOLOGIN `lens_writer`/`lens_reader` roles, so a non-superuser
 migration DSN needs `CREATEROLE`, or a superuser must pre-create those roles
 (`create role lens_writer nologin; create role lens_reader nologin;`) before
 first startup. See [chart/README.md](chart/README.md) for values, Secret
-keys, database roles, query gating, and the collector DaemonSet chart.
+keys (including required keys for an external `ingestToken.create=false`
+Secret), database roles, query gating, and the collector DaemonSet chart.
+
+The `ghcr.io/weftplane/weftplane-lens` image and the `weftplane-lens` OCI chart
+are keyless cosign-signed. Images carry SPDX JSON SBOM and SLSA-lite
+provenance attestations (verified in-workflow), and each release creates a
+GitHub release with the chart package attached; both come from the shared
+`component-release.yml` workflow in `weftplane/weftplane`, which requires a
+successful `ci.yml` push run on `main` for the tagged commit before publishing.
 
 ## Running
 
@@ -100,12 +134,21 @@ keys, database roles, query gating, and the collector DaemonSet chart.
 LENS_DATABASE_URL=postgres://... LENS_INGEST_TOKENS=dev-token ./lens
 ```
 
-Listeners: `:4318` usage-v1 ingest + OTLP/HTTP, `:4317` OTLP/gRPC, `:8081`
+Listeners: `:4318` usage-v1 ingest (plus OTLP/HTTP `/v1/traces` when OTLP is
+enabled), `:4317` OTLP/gRPC (only when OTLP is enabled), `:8081`
 ops (`/healthz`, `/readyz`, `/metrics`). The query listener on `:9443`
 opens only when query tokens are configured (`LENS_QUERY_TOKENS`) and
 `LENS_CURSOR_KEY` is set; without them ingest stays up and the query API is
-disabled. OTLP ingest is token-bound via `LENS_OTLP_BINDINGS`; when unset,
-OTLP denies all traffic while the usage-v1 endpoint stays up.
+disabled. OTLP ingest is token-bound via `LENS_OTLP_BINDINGS`: with bindings
+configured, `/v1/traces` and the 4317 listener serve; when `LENS_OTLP_BINDINGS`
+is unset, OTLP is disabled — the `/v1/traces` route is not mounted and the
+4317 listener never opens, while usage-v1 and ops stay up. The `lens up` log
+line names only the listeners actually started. Server-side only
+`LENS_CURSOR_KEY` has a minimum length (>=32 chars, enforced at startup);
+ingest, OTLP binding, and query tokens are accepted at any non-empty length —
+the chart enforces the 32-character minimum for explicit chart values, and
+operators supplying an external Secret (`ingestToken.create=false`) must
+uphold it themselves.
 
 Operations knobs: `LENS_QUOTA_*` (per-pod token buckets),
 `LENS_RETENTION_*` (retention job interval and tier TTLs),

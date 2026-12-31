@@ -39,10 +39,11 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if .Values.storage.initContainer.enabled }}
+      {{- include "weftplane-lens-collector.validateStorage" . }}
+{{- if and .Values.storage.initContainer.enabled (eq .Values.storage.type "hostPath") }}
       initContainers:
         - name: storage-init
-          image: "{{ .Values.storage.initContainer.image.repository }}:{{ .Values.storage.initContainer.image.tag }}"
+          image: {{ include "weftplane-lens-collector.imageRef" (dict "image" .Values.storage.initContainer.image) | quote }}
           imagePullPolicy: {{ .Values.storage.initContainer.image.pullPolicy }}
           command: ["sh", "-c"]
           args:
@@ -65,7 +66,7 @@ spec:
       {{- end }}
       containers:
         - name: collector
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ include "weftplane-lens-collector.imageRef" (dict "image" .Values.image) | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - --config=/etc/otelcol-contrib/config.yaml
@@ -127,8 +128,15 @@ spec:
               - key: config.yaml
                 path: config.yaml
         - name: storage
+          {{- if eq .Values.storage.type "hostPath" }}
           hostPath:
             path: {{ .Values.storage.path | quote }}
-            type: DirectoryOrCreate
+            type: {{ .Values.storage.hostPath.type | default "DirectoryOrCreate" | quote }}
+          {{- else }}
+          emptyDir:
+            {{- with .Values.storage.emptyDir.sizeLimit }}
+            sizeLimit: {{ . | quote }}
+            {{- end }}
+          {{- end }}
         - name: tmp
           emptyDir: {}

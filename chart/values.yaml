@@ -1,12 +1,16 @@
 # Values per docs/design.md §3.1: one binary — 4318 usage+OTLP/HTTP,
-# 4317 OTLP/gRPC, 9443 C9 query API (ConnectRPC), 8081 ops
+# 4317 OTLP/gRPC (only when OTLP bindings are configured), 9443 C9 query API
+# (ConnectRPC, only when query tokens are configured), 8081 ops
 # (/healthz /readyz /metrics). Lens needs no Kubernetes API access.
 replicaCount: 1
 fullnameOverride: ""
 
 image:
   repository: ghcr.io/weftplane/weftplane-lens
-  tag: "" # defaults to v-prefixed .Chart.AppVersion
+  tag: "" # defaults to v-prefixed .Chart.AppVersion (ignored when digest is set)
+  # Optional digest pin: must be sha256:<64 lowercase hex>. When set the image
+  # renders as repository@digest; a malformed digest fails the render.
+  digest: ""
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -38,26 +42,77 @@ serviceNames:
 #   tokens         — optional comma-separated allowlist for dev clusters
 #                    with several bindings; LENS_INGEST_TOKENS reads this
 #                    key when set, `token` otherwise.
-#   otlp-bindings  — LENS_OTLP_BINDINGS JSON (see below) when set.
-#   query-tokens   — LENS_QUERY_TOKENS JSON (see below) when set.
-#   cursor-key     — LENS_CURSOR_KEY when query tokens are configured.
-# Token material never lands in the Deployment spec. To reference a
-# platform-provisioned Secret instead, set create=false and keep the key
-# names above.
+#   otlp-bindings  — LENS_OTLP_BINDINGS JSON when telemetry.otlp.enabled or
+#                    legacy otlpBindings is set.
+#   query-tokens   — LENS_QUERY_TOKENS JSON when telemetry.query.enabled or
+#                    legacy queryTokens is set.
+#   cursor-key     — LENS_CURSOR_KEY when query is enabled (>=32 chars).
+#   lens-query-token — raw query token (Console BFF WFP_LENS_QUERY_TOKEN)
+#                    when telemetry.query.enabled.
+# Explicit token values must be at least 32 characters: ingestToken.token,
+# each ingestToken.tokens entry, telemetry.otlp.token, telemetry.query.token,
+# telemetry.query.cursorKey, cursorKey, and every token in legacy
+# otlpBindings/queryTokens JSON; shorter values fail the render.
+# Token material never lands in the Deployment spec. To reference an
+# external platform-provisioned Secret instead, set create=false and
+# pre-create it with the keys Lens reads for the enabled surfaces:
+#   token (or tokens when ingestToken.tokens is set) — always
+#   otlp-bindings                                  — OTLP enabled
+#   query-tokens, cursor-key                       — query enabled
+#   lens-query-token                               — Console BFF only
+# Helm does not validate the contents of an external Secret: the operator
+# must ensure those keys exist and every token is >=32 characters. Server-
+# side, only cursor-key has a min-length check (>=32); ingest/OTLP/query
+# tokens are accepted at any non-empty length. The checksum/telemetry pod
+# annotation is a render-time rollout trigger only, not tamper protection.
 ingestToken:
   create: true
   name: lens-ingest-token
   token: ""
   tokens: ""
 
-# OTLP per-cluster bindings (§7.1): LENS_OTLP_BINDINGS JSON
-# ([{token, cluster, workspace_id}]). Unset = OTLP fail-closed (deny
-# everything) while the usage-v1 endpoint stays up.
+# Structured telemetry block (umbrella-friendly single block). When
+# ingestToken.create=true the chart self-provisions the Secret keys:
+#   telemetry.otlp.enabled  -> otlp-bindings JSON [{token,cluster,workspace_id}]
+#   telemetry.query.enabled -> query-tokens JSON [{token,class,scopes}],
+#                              cursor-key (>=32 chars), and raw
+#                              lens-query-token for the Console BFF.
+# Raw ingest tokens are generated when empty:
+#   telemetry.otlp.token  empty reuses stored secret `token` (else generates)
+#   telemetry.query.token empty reuses stored `lens-query-token` (else generates)
+#   telemetry.query.cursorKey empty reuses stored `cursor-key` (else generates)
+# Explicit values always win. Query tokens require class `human` or `internal`
+# (schema: {token,class,scopes}); scopes: platform, telemetry.admin,
+# workspace:{uuid}, project:{uuid}. Defaults keep both surfaces disabled.
+# telemetry.otlp.enabled conflicts with legacy otlpBindings, and
+# telemetry.query.enabled conflicts with legacy queryTokens.
+# Explicit telemetry.otlp.token, telemetry.query.token, and
+# telemetry.query.cursorKey values must be >=32 characters.
+telemetry:
+  otlp:
+    enabled: false
+    token: "" # raw per-cluster OTLP ingest token (>=32 chars if set); empty = reuse stored `token` or generate
+    cluster: ""
+    workspaceId: ""
+  query:
+    enabled: false
+    token: "" # raw query bearer token (>=32 chars if set); empty = reuse stored `lens-query-token` or generate
+    class: "human" # query token schema: human | internal
+    scopes: ["platform"]
+    cursorKey: "" # empty = reuse stored `cursor-key` or generate >=32 chars; explicit value must be >=32 chars
+
+# Legacy OTLP per-cluster bindings (§7.1): LENS_OTLP_BINDINGS JSON
+# ([{token, cluster, workspace_id}]). Unset = OTLP disabled: the OTLP/HTTP
+# route is not mounted and the gRPC listener never starts, while usage-v1
+# stays up. Malformed JSON or any token <32 chars fails the render.
+# Mutually exclusive with telemetry.otlp.enabled.
 otlpBindings: ""
 
-# C9 query API (§5.4): LENS_QUERY_TOKENS JSON ([{token, class, scopes}]).
+# Legacy C9 query API (§5.4): LENS_QUERY_TOKENS JSON ([{token, class, scopes}]).
 # Unset = the 9443 listener never opens (ingest stays up). Requires
-# cursorKey (>=32 chars, validated again at process load — exit 1).
+# cursorKey (>=32 chars, validated at render and process load — exit 1).
+# Malformed JSON or any token <32 chars fails the render.
+# Mutually exclusive with telemetry.query.enabled.
 queryTokens: ""
 cursorKey: ""
 
@@ -104,13 +159,16 @@ workspaceSettings: ""
 workspaceSettingsSecret: ""
 workspaceSettingsSecretKey: settings
 
-# Default-deny NetworkPolicy: denies all ingress/egress except the configured
-# Lens listeners, cluster DNS, and the Postgres port. Ingest (4318/4317) uses
+# Default-deny NetworkPolicy: allows only the configured Lens listener ports,
+# cluster DNS, and the Postgres port. Ingest (4318/4317; the 4317 port stays in
+# the rule/Service when OTLP is disabled, but no listener serves it) uses
 # ingress.from; ops (8081) uses ingress.opsFrom; an empty list permits any
 # source on that rule's ports only. Query (9443) is restricted by default to
-# same-namespace pods (querySameNamespace) plus any ingress.queryFrom peers;
+# same-namespace pods (querySameNamespace) plus any ingress.queryFrom peers
+# (a cross-namespace Console/Core caller needs a queryFrom peer);
 # set querySameNamespace=false and leave queryFrom empty to deny 9443 entirely.
-# Set egress.database.cidr when the database is outside the pod CIDR.
+# egress.database.cidr optionally restricts DB egress to that CIDR; empty
+# allows any destination on the DB port.
 networkPolicy:
   enabled: true
   ingress:
